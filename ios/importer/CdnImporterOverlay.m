@@ -183,6 +183,11 @@ static BOOL CdnWindowLooksLikeFloatingLayer(UIWindow *window, UIWindow *ownWindo
                    selector:@selector(handleApplicationDidBecomeActive:)
                        name:UIApplicationDidBecomeActiveNotification
                      object:nil];
+        // 面板改了「强制显示 / 自动」之后立刻复查，不用等看门狗那 30 秒
+        [center addObserver:self
+                   selector:@selector(handleBallStateChanged:)
+                       name:CdnImporterBallStateChangedNotification
+                     object:nil];
     }
     return self;
 }
@@ -428,10 +433,12 @@ static BOOL CdnWindowLooksLikeFloatingLayer(UIWindow *window, UIWindow *ownWindo
     self.ball.hidden = !visible;
 }
 
-#pragma mark - 资源完整就把球收起来
+#pragma mark - 该收球就收球
 
-/// 资源已完整（客户端 isDownloaded()/isAssetComplete() 同口径）⇒ 藏球；不完整 ⇒ 球回来。
-/// 三条触发路径：install 之后、看门狗每 ≈30s、App 回到前台；状态没翻转时不记日志。
+/// 收球判据见 CdnImporterBallShouldHide()：导入成功过（成果还在）或资源本来就完整。
+/// 关键点：游戏自己补下载额外资源时会留下 partial_downloaded*，旧口径据此判「不完整」把球放回来 ——
+/// 现在只有「导入成功过」这个事实能决定，不再被游戏的一次下载翻转。
+/// 触发路径：install 之后、看门狗每 ≈30s、App 回到前台、面板改开关；状态没翻转时不记日志。
 - (void)refreshBallVisibilityForCompleteness {
     if (![NSThread isMainThread]) {
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -447,19 +454,28 @@ static BOOL CdnWindowLooksLikeFloatingLayer(UIWindow *window, UIWindow *ownWindo
         }
         return;
     }
-    BOOL complete = CdnImporterAssetsAreComplete();
-    if (complete == self.completenessHidesBall) {
+    BOOL shouldHide = CdnImporterBallShouldHide();
+    if (shouldHide == self.completenessHidesBall) {
         return;
     }
-    self.completenessHidesBall = complete;
-    [self setBallVisible:!complete];
-    if (complete) {
+    self.completenessHidesBall = shouldHide;
+    [self setBallVisible:!shouldHide];
+    if (shouldHide) {
         [self hidePanel];
-        CdnImporterLog(@"[overlay] 资源已完整（%@），收起悬浮球；想再导入就删掉 info.json，"
-                       @"或把 NSUserDefaults 的 CdnImporterForceBall 设为 YES", CdnImporterAssetCompletenessNote());
+        CdnImporterLog(@"[overlay] 收起悬浮球：%@", CdnImporterBallVisibilityNote());
     } else {
-        CdnImporterLog(@"[overlay] 资源又不完整了（%@），悬浮球回来了", CdnImporterAssetCompletenessNote());
+        CdnImporterLog(@"[overlay] 悬浮球回来了：%@", CdnImporterBallVisibilityNote());
     }
+}
+
+- (void)handleBallStateChanged:(NSNotification *)note {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self refreshBallVisibilityForCompleteness];
+        });
+        return;
+    }
+    [self refreshBallVisibilityForCompleteness];
 }
 
 - (void)handleApplicationDidBecomeActive:(NSNotification *)note {

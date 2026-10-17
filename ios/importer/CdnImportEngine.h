@@ -15,6 +15,7 @@ NS_ASSUME_NONNULL_BEGIN
 typedef NS_ENUM(NSInteger, CdnImportStage) {
     CdnImportStageIdle = 0,
     CdnImportStageIndexing,
+    CdnImportStageVerifying,
     CdnImportStageExtracting,
     CdnImportStageFinalizing,
     CdnImportStageFinished,
@@ -58,8 +59,9 @@ NSString *CdnImportStageName(CdnImportStage stage);
 @property (nonatomic) BOOL allowMissingArchives;
 /// 开始解压前是否清空 <download>（默认 YES；清空才能保证终态统计与覆盖语义正确）。
 @property (nonatomic) BOOL clearDownloadDirectoryFirst;
-/// 是否对被导入的归档整包做 sha256 深度校验（默认取 CdnImporterDeepVerifyEnabled()）。
-@property (nonatomic) BOOL deepVerify;
+/// 解压之前是否先逐个归档比一遍整包 sha256（默认取 CdnImporterVerifyContentEnabled()，即 YES）。
+/// 开着时「索引 → 缺包检查 → 内容校验」全过了才会碰目标目录；关掉则整个校验阶段跳过。
+@property (nonatomic) BOOL verifyContent;
 /// 只做阶段①②（索引 + 缺包检查），一个字节都不写 —— 选完文件先「预检」用。
 @property (nonatomic) BOOL dryRun;
 

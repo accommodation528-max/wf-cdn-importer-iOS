@@ -14,6 +14,9 @@ NSString *const CdnImporterDeepVerifyKey = @"CdnImporterDeepVerify";
 NSString *const CdnImporterBallXKey = @"CdnImporterBallX";
 NSString *const CdnImporterBallYKey = @"CdnImporterBallY";
 NSString *const CdnImporterForceBallKey = @"CdnImporterForceBall";
+NSString *const CdnImporterVerifyContentKey = @"CdnImporterVerifyContent";
+
+NSNotificationName const CdnImporterBallStateChangedNotification = @"CdnImporterBallStateChanged";
 
 NSString *const CdnImporterErrorDomain = @"com.starpoint.cdnimporter";
 NSString *const CdnImporterDetailsKey = @"CdnImporterDetails";
@@ -353,6 +356,18 @@ BOOL CdnImporterDeepVerifyEnabled(void) {
     return [value boolValue];
 }
 
+/// 新键优先；没设过就看历史键（老用户可能把「深度校验」关过）；两个键都没有 → 默认开。
+BOOL CdnImporterVerifyContentEnabled(void) {
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    if ([defaults objectForKey:CdnImporterVerifyContentKey] != nil) {
+        return [defaults boolForKey:CdnImporterVerifyContentKey];
+    }
+    if ([defaults objectForKey:CdnImporterDeepVerifyKey] != nil) {
+        return CdnImporterDeepVerifyEnabled();
+    }
+    return YES;
+}
+
 #pragma mark - 资源完整度（资源齐了就把悬浮球收起来）
 
 NSString *CdnImporterDocumentsDirectory(void) {
@@ -597,4 +612,62 @@ BOOL CdnImporterWriteJSONAtomically(NSDictionary<NSString *, id> *object, NSStri
     }
     if (error != NULL && *error == nil) *error = replaceError;
     return [manager fileExistsAtPath:path];
+}
+
+#pragma mark - 悬浮球：导入成功过就不再自动冒出来
+
+NSString *CdnImporterImportedMarkerPath(void) {
+    NSString *directory = [CdnImporterApplicationSupport() stringByAppendingPathComponent:@"CdnImporter"];
+    return [directory stringByAppendingPathComponent:@"imported.json"];
+}
+
+NSDictionary<NSString *, id> * _Nullable CdnImporterImportedMarker(void) {
+    id object = CdnImporterJSONFromFile(CdnImporterImportedMarkerPath(), NULL);
+    return [object isKindOfClass:[NSDictionary class]] ? object : nil;
+}
+
+BOOL CdnImporterWriteImportedMarker(NSDictionary<NSString *, id> *object, NSError **error) {
+    if (object == nil) return NO;
+    NSString *path = CdnImporterImportedMarkerPath();
+    if (!CdnImporterEnsureDirectory([path stringByDeletingLastPathComponent], error)) return NO;
+    return CdnImporterWriteJSONAtomically(object, path, error);
+}
+
+BOOL CdnImporterClearImportedMarker(void) {
+    return CdnImporterRemoveItem(CdnImporterImportedMarkerPath());
+}
+
+/// 「导入成功的成果还在」：download/ 在、info.json 是能解析的字典、version 不早于计划目标版本。
+/// 故意不看 partial_downloaded* 与 assetRecoveryInfo（见头文件里的说明）。
+static BOOL CdnImporterImportedTracesIntact(void) {
+    NSFileManager *manager = [NSFileManager defaultManager];
+    if (![manager fileExistsAtPath:CdnImporterAssetDownloadDir()]) return NO;
+    NSDictionary<NSString *, id> *info = CdnImporterJSONFromFile(CdnImporterInfoJsonPath(), NULL);
+    if (info == nil) return NO;
+    id version = info[@"version"];
+    if (![version isKindOfClass:[NSString class]] || [version length] == 0) return NO;
+    return CdnImporterAssetVersionIsCurrent(version, [CdnImportPlan sharedPlan].targetVersion);
+}
+
+BOOL CdnImporterBallShouldHide(void) {
+    if (CdnImporterImportedTracesIntact()) return YES;   // 成功导入过，而且成果还在
+    return CdnImporterAssetsAreComplete();
+}
+
+NSString *CdnImporterBallVisibilityNote(void) {
+    if (CdnImporterForceBallEnabled()) {
+        return @"强制显示中（面板「悬浮球(强制)」已开：资源再完整、再导入过也留着球）";
+    }
+    if (CdnImporterImportedTracesIntact()) {
+        id at = CdnImporterImportedMarker()[@"at"];
+        if ([at isKindOfClass:[NSString class]] && [at length] > 0) {
+            return [NSString stringWithFormat:@"已导入过（%@ 写入 info.json），不再自动出现；想再导入点面板「悬浮球(强制)」", at];
+        }
+        return @"已导入过（info.json 在、版本不早于计划目标），不再自动出现；想再导入点面板「悬浮球(强制)」";
+    }
+    if (CdnImporterAssetsAreComplete()) {
+        return [NSString stringWithFormat:@"资源已完整（%@），自动收起；想再导入点面板「悬浮球(强制)」",
+                                          CdnImporterAssetCompletenessNote()];
+    }
+    return [NSString stringWithFormat:@"显示中：%@", CdnImporterAssetCompletenessNote()];
 }

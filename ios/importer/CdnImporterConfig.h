@@ -28,6 +28,7 @@ NS_ASSUME_NONNULL_BEGIN
 extern NSString *const CdnImporterPatchBaseKey;      ///< NSString，覆盖 baseUrl
 extern NSString *const CdnImporterStorageRootKey;    ///< NSString，覆盖 Local Store 根（只该用于调试）
 extern NSString *const CdnImporterDeepVerifyKey;     ///< BOOL，逐归档校验 sha256（慢，默认 NO）
+extern NSString *const CdnImporterVerifyContentKey;  ///< BOOL，解压前先验内容（默认 YES，见下面的取值函数）
 extern NSString *const CdnImporterBallXKey;          ///< double，悬浮球位置
 extern NSString *const CdnImporterBallYKey;          ///< double，悬浮球位置
 extern NSString *const CdnImporterForceBallKey;      ///< BOOL，资源已完整时也强制显示悬浮球
@@ -100,8 +101,14 @@ NSArray<NSString *> *CdnImporterPartialFilePaths(void);
 /// 生效的 baseUrl（plist 覆写 > 编译期常量）
 NSString *CdnImporterEffectivePatchBase(void);
 
-/// 是否开启逐归档 sha256 深度校验
+/// 是否开启逐归档 sha256 深度校验（历史键 CdnImporterDeepVerify；新键没设时作为回退）
 BOOL CdnImporterDeepVerifyEnabled(void);
+
+/// 是否在解压之前先逐归档验内容（sha256，默认 **YES**）。
+/// 为什么默认开：输入里混进别的版本 / 别的平台（安卓那 677 个）的分卷时，宁可一个字节都不动地
+/// 报「这套不是 1.4.54 的 iOS 套装」，也不要把 10 GB 写成半对半错、再让游戏去补下载。
+/// 关掉能省一遍全量读取（约一半时间），代价是「归档名对、字节数对、内容不对」要到解压后才发现。
+BOOL CdnImporterVerifyContentEnabled(void);
 
 #pragma mark - 资源完整度（资源齐了就把悬浮球收起来）
 
@@ -123,6 +130,27 @@ NSString *CdnImporterAssetCompletenessNote(void);
 
 /// 资源完整时是否仍强制显示悬浮球（NSUserDefaults 键 CdnImporterForceBall，默认 NO）
 BOOL CdnImporterForceBallEnabled(void);
+
+#pragma mark - 悬浮球：导入成功过就不再自动冒出来
+
+/// 导入成功的标记文件（<App Support>/CdnImporter/imported.json）与其读写
+NSString *CdnImporterImportedMarkerPath(void);
+NSDictionary<NSString *, id> * _Nullable CdnImporterImportedMarker(void);
+BOOL CdnImporterWriteImportedMarker(NSDictionary<NSString *, id> *object, NSError **error);
+BOOL CdnImporterClearImportedMarker(void);
+
+/// 悬浮球状态被面板改动时广播一次（overlay 收到就立刻复查，不用等看门狗那 30 秒）
+extern NSNotificationName const CdnImporterBallStateChangedNotification;
+
+/// 悬浮球是否该收起来。判据 = 「导入成功过且成果还在（download/ + info.json 版本不早于计划目标）」
+/// 或者 CdnImporterAssetsAreComplete()。
+/// 与 CdnImporterAssetsAreComplete() 的关键区别：这里**不看** partial_downloaded* 与 assetRecoveryInfo ——
+/// 游戏自己补下载额外资源时必然留下 partial（下到一半时 version 已是新版），旧口径据此判「不完整」，
+/// 于是球就在游戏下载时冒回来了。
+BOOL CdnImporterBallShouldHide(void);
+
+/// 上面这个判断的人类可读说明（面板/日志直接展示；永不为 nil）
+NSString *CdnImporterBallVisibilityNote(void);
 
 #pragma mark - 小工具
 

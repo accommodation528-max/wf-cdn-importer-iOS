@@ -113,10 +113,11 @@ static BOOL CdnPanelNameLooksLikeTar(NSString *name) {
         @[@"开始导入", @"handleImport:"],
         @[@"取消", @"handleCancel:"],
         @[@"关闭", @"handleClose:"],
-        @[@"深度校验", @"handleToggleDeepVerify:"],
+        @[@"内容校验", @"handleToggleVerifyContent:"],
         @[@"导出日志", @"handleExportLog:"],
         @[@"撤销上次", @"handleUndoLastPick:"],
         @[@"清空选择", @"handleClearPicks:"],
+        @[@"悬浮球(自动)", @"handleToggleForceBall:"],
     ];
     for (NSArray *spec in specs) {
         UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
@@ -133,7 +134,8 @@ static BOOL CdnPanelNameLooksLikeTar(NSString *name) {
     }
     // 「开始导入」用醒目色
     self.actionButtons[3].backgroundColor = [UIColor colorWithRed:0.15 green:0.47 blue:0.85 alpha:1.0];
-    [self updateDeepVerifyButton];
+    [self updateVerifyContentButton];
+    [self updateForceBallButton];
 
     [self appendLog:[NSString stringWithFormat:@"导入计划：%@ → %@，%lu 个归档，压缩态 %@",
                      [CdnImportPlan sharedPlan].baselineVersion,
@@ -218,6 +220,7 @@ static BOOL CdnPanelNameLooksLikeTar(NSString *name) {
         [text appendString:@"尚无 info.json（未导入过，或导入未完成）\n"];
     }
     [text appendFormat:@"资源完整度：%@\n", CdnImporterAssetCompletenessNote()];
+    [text appendFormat:@"悬浮球：%@\n", CdnImporterBallVisibilityNote()];
 
     NSString *dummyDir = CdnImporterAssetDummyDir();
     BOOL downloadExists = [[NSFileManager defaultManager] fileExistsAtPath:CdnImporterAssetDownloadDir()];
@@ -555,26 +558,52 @@ static BOOL CdnPanelNameLooksLikeTar(NSString *name) {
 
 #pragma mark - 开关与日志导出
 
-- (void)updateDeepVerifyButton {
+- (void)updateVerifyContentButton {
     if (self.actionButtons.count < 8) return;
-    BOOL on = CdnImporterDeepVerifyEnabled();
-    [self.actionButtons[6] setTitle:(on ? @"深度校验(开)" : @"深度校验(关)") forState:UIControlStateNormal];
+    BOOL on = CdnImporterVerifyContentEnabled();
+    [self.actionButtons[6] setTitle:(on ? @"内容校验(开)" : @"内容校验(关)") forState:UIControlStateNormal];
     self.actionButtons[6].backgroundColor = on
         ? [UIColor colorWithRed:0.55 green:0.33 blue:0.10 alpha:1.0]
         : [UIColor colorWithWhite:0.30 alpha:1.0];
 }
 
-- (void)handleToggleDeepVerify:(UIButton *)sender {
+- (void)handleToggleVerifyContent:(UIButton *)sender {
     if (self.busy) {
-        [self appendLog:@"导入进行中，深度校验开关在下次导入生效"];
+        [self appendLog:@"导入进行中，内容校验开关在下次导入生效"];
     }
-    BOOL now = !CdnImporterDeepVerifyEnabled();
-    [[NSUserDefaults standardUserDefaults] setBool:now forKey:CdnImporterDeepVerifyKey];
+    BOOL now = !CdnImporterVerifyContentEnabled();
+    [[NSUserDefaults standardUserDefaults] setBool:now forKey:CdnImporterVerifyContentKey];
     [[NSUserDefaults standardUserDefaults] synchronize];
-    [self updateDeepVerifyButton];
-    [self appendLog:[NSString stringWithFormat:@"深度校验（逐包整包 sha256）已%@%@",
+    [self updateVerifyContentButton];
+    [self appendLog:[NSString stringWithFormat:@"内容校验（解压前逐包比 sha256）已%@%@",
                      now ? @"开启" : @"关闭",
-                     now ? @"：每个归档会完整读两遍，导入时间约翻倍" : @""]];
+                     now ? @"：混进别版本 / 别平台的分卷会在动目标目录之前就被拦下"
+                         : @"：省一遍全量读取，但可能写出半对半错的数据"]];
+}
+
+- (void)updateForceBallButton {
+    if (self.actionButtons.count < 11) return;
+    BOOL on = CdnImporterForceBallEnabled();
+    [self.actionButtons[10] setTitle:(on ? @"悬浮球(强制)" : @"悬浮球(自动)") forState:UIControlStateNormal];
+    self.actionButtons[10].backgroundColor = on
+        ? [UIColor colorWithRed:0.55 green:0.33 blue:0.10 alpha:1.0]
+        : [UIColor colorWithWhite:0.30 alpha:1.0];
+}
+
+- (void)handleToggleForceBall:(UIButton *)sender {
+    BOOL now = !CdnImporterForceBallEnabled();
+    [[NSUserDefaults standardUserDefaults] setBool:now forKey:CdnImporterForceBallKey];
+    [[NSUserDefaults standardUserDefaults] synchronize];
+    if (now) {
+        // 「强制」= 重新接管显示：清掉「已导入过」标记，下次导入成功还会再写回来
+        CdnImporterClearImportedMarker();
+    }
+    [self updateForceBallButton];
+    [self appendLog:[NSString stringWithFormat:@"悬浮球：%@", now
+                     ? @"改为强制显示（资源完整 / 已导入过也留着球，方便再点「开始导入」）"
+                     : @"改回自动（已导入过或资源完整就自动收起；缺资源时自己出现）"]];
+    [self refreshFromDisk];
+    [[NSNotificationCenter defaultCenter] postNotificationName:CdnImporterBallStateChangedNotification object:nil];
 }
 
 - (void)handleExportLog:(UIButton *)sender {

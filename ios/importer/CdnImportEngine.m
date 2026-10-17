@@ -2,8 +2,9 @@
 //  CdnImportEngine.m
 //  CdnImporter
 //
-//  四阶段：①索引输入 ②严格检查缺包（缺包即退出，不做破坏性动作）
-//          ③按计划顺序解压进 <dummy>/download ④收尾写 info.json + 删 partial 文件。
+//  五阶段：①索引输入 ②严格检查缺包（缺包即退出，不做破坏性动作）
+//          ②.5 先验内容（逐归档整包 sha256，默认开 —— 混进别版本/别平台的分卷时一个字节都不动）
+//          ③按计划顺序解压进 <dummy>/download ④收尾写 info.json + 删 partial + 记「导入成功」标记。
 //
 //  为什么顺序如此重要：full 基线（1.4.0）+ 54 步 diff 的语义是「后解压的同名文件覆盖先解压的」，
 //  所以必须严格按计划顺序走，不能按用户选文件的顺序或文件名顺序。
@@ -15,11 +16,13 @@
 #import "CdnArchiveSource.h"
 
 static const uint64_t kCdnFreeSpaceSlack = 1ULL << 30;   // 额外留 1 GB 余量
+static const NSUInteger kCdnContentMismatchReportCap = 10;   // 内容校验报错最多点名前 10 个归档
 
 NSString *CdnImportStageName(CdnImportStage stage) {
     switch (stage) {
         case CdnImportStageIdle:       return @"空闲";
         case CdnImportStageIndexing:   return @"索引输入";
+        case CdnImportStageVerifying:  return @"校验内容";
         case CdnImportStageExtracting: return @"解压导入";
         case CdnImportStageFinalizing: return @"收尾";
         case CdnImportStageFinished:   return @"完成";
@@ -90,7 +93,7 @@ NSString *CdnImportStageName(CdnImportStage stage) {
         _plan = [CdnImportPlan sharedPlan];
         _allowMissingArchives = NO;
         _clearDownloadDirectoryFirst = YES;
-        _deepVerify = CdnImporterDeepVerifyEnabled();
+        _verifyContent = CdnImporterVerifyContentEnabled();
         _warnings = [NSMutableArray array];
         _problems = [NSMutableArray array];
         _stage = CdnImportStageIdle;
@@ -321,6 +324,9 @@ NSString *CdnImportStageName(CdnImportStage stage) {
         self.stage = CdnImportStageFinished;
         [self reportProgress:@"预检完成（未写文件）" force:YES];
         [self log:@"%@", previewResult.summaryText];
+        if (self.verifyContent) {
+            [self log:@"（预检是只读的：只对清单。点「开始导入」时会先逐包比 sha256，全对才开始清目录解压）"];
+        }
         return previewResult;
     }
 
@@ -343,6 +349,22 @@ NSString *CdnImportStageName(CdnImportStage stage) {
             return nil;
         }
         [self log:@"allowMissingArchives = YES，继续导入（终态会与实体表口径不一致）"];
+    }
+
+    // ── 阶段 ②.5：先验内容再解压（默认开）────────────────────────
+    // 放在清空目标目录之前，也放在写任何字节之前：输入里混了别版本/别平台的分卷时，
+    // 这一步是唯一能「一个字节都没动就停下」的地方。
+    if (self.verifyContent) {
+        NSError *verifyError = nil;
+        if (![self verifyContentWithIndex:index plan:plan error:&verifyError]) {
+            if (self.cancelled) return [self cancelledResultWithError:error];
+            if (error != NULL) *error = verifyError;
+            self.stage = CdnImportStageFailed;
+            [self reportProgress:@"内容校验失败，已中止（未改动目标目录）" force:YES];
+            return nil;
+        }
+    } else {
+        [self log:@"内容校验已关闭：只比对归档名与字节数，不读内容（面板「内容校验(关)」可再打开）"];
     }
 
     // ── 阶段 ③：按计划顺序解压 ────────────────────────────────────
@@ -421,19 +443,6 @@ NSString *CdnImportStageName(CdnImportStage stage) {
                 return nil;
             }
             [self.warnings addObject:reason];
-        }
-
-        if (self.deepVerify) {
-            NSError *digestError = nil;
-            NSString *digest = CdnSHA256Base64OfSource(source, &digestError);
-            if (digest == nil || ![digest isEqualToString:item.sha256Base64]) {
-                [handle releaseSource];
-                if (error != NULL) {
-                    *error = CdnError(CdnImporterErrorFormat, @"%@ 的 sha256 与计划不符（深度校验）", item.basename);
-                }
-                self.stage = CdnImportStageFailed;
-                return nil;
-            }
         }
 
         NSError *archiveError = nil;
@@ -594,6 +603,30 @@ NSString *CdnImportStageName(CdnImportStage stage) {
     NSURL *downloadURL = [NSURL fileURLWithPath:downloadDir isDirectory:YES];
     [downloadURL setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:NULL];
 
+    // 记下「这台机器成功导入过一次」：悬浮球据此永久收起，不再因为游戏自己补下载额外资源而冒回来。
+    // 只在终态真的对上实体表口径时才记 —— 走「缺包也继续」硬凑完的那一次不算成功。
+    // 标记写失败只记日志：资源已经就位，不该因为一个书签把这次导入判成失败。
+    if (totalsMatch) {
+        NSString *markerStamp = [[ISO8601DateFormatter new] stringFromDate:[NSDate date]];
+        NSDictionary<NSString *, id> *marker = @{
+            @"at": markerStamp ?: @"",
+            @"version": plan.targetVersion ?: @"",
+            @"archives": @(archiveCount),
+            @"files": @(uniqueFiles),
+            @"bytes": @(finalBytes),
+            @"by": @"CdnImporter",
+        };
+        NSError *markerError = nil;
+        if (CdnImporterWriteImportedMarker(marker, &markerError)) {
+            [self log:@"已记下导入成功标记（%@）：以后悬浮球只在缺资源时出现", CdnImporterImportedMarkerPath()];
+        } else {
+            [self log:@"⚠️ 没能写下导入成功标记（%@）：悬浮球仍按「资源是否完整」判断",
+                  markerError.localizedDescription ?: @"未知错误"];
+        }
+    } else {
+        [self log:@"终态不完整，不写「导入成功」标记：悬浮球会继续显示，方便你再导一次"];
+    }
+
     CdnImportResult *result = [[CdnImportResult alloc] init];
     result.archiveCount = archiveCount;
     result.expectedArchiveCount = plan.items.count;
@@ -616,6 +649,108 @@ NSString *CdnImportStageName(CdnImportStage stage) {
               CdnImporterHumanCount(uniqueFiles), CdnImporterHumanBytes(finalBytes)];
     }
     return result;
+}
+
+/// 阶段 ②.5：解压之前把每个归档整包 sha256 比一遍（默认开）。
+/// 输入里混进别的版本 / 别的平台（安卓那套 677 个）的分卷时，这里一个字节都不动地停下，
+/// 报清楚「哪个归档不对、来自哪个文件」，而不是把 10 GB 写成半对半错、再让游戏去补下载。
+/// 返回 NO 时 *error 已填好（取消走调用方的 cancelled 分支，这里不碰 error）。
+- (BOOL)verifyContentWithIndex:(CdnArchiveIndex *)index
+                          plan:(CdnImportPlan *)plan
+                         error:(NSError **)error {
+    self.stage = CdnImportStageVerifying;
+    self.archivesDone = 0;
+    self.compressedDone = 0;
+    [self reportProgress:@"正在校验归档内容（逐包 sha256）…" force:YES];
+
+    NSUInteger verified = 0;
+    NSUInteger unreadable = 0;
+    uint64_t bytesDone = 0;
+    NSMutableArray<NSString *> *failures = [NSMutableArray array];
+    NSDate *verifyStartedAt = [NSDate date];
+
+    for (CdnImportPlanItem *item in plan.items) {
+        if (self.cancelled) return NO;
+        CdnArchiveHandle *handle = [index handleForBasename:item.basename];
+        if (handle == nil) continue;   // 缺包已在阶段②处理过（这里只管「在，但内容不对」）
+
+        NSString *problem = nil;
+        NSString *actualDigest = nil;
+        @autoreleasepool {
+            NSError *sourceError = nil;
+            id<CdnArchiveSource> source = [handle acquireSourceWithError:&sourceError];
+            if (source == nil) {
+                unreadable++;
+                problem = [NSString stringWithFormat:@"%@：打不开（%@）", item.basename,
+                           sourceError.localizedDescription ?: @"未知错误"];
+            } else {
+                NSError *digestError = nil;
+                actualDigest = CdnSHA256Base64OfSource(source, &digestError);
+                [handle releaseSource];
+                if (actualDigest == nil) {
+                    unreadable++;
+                    problem = [NSString stringWithFormat:@"%@：读不完（%@）", item.basename,
+                               digestError.localizedDescription ?: @"未知错误"];
+                } else if (![actualDigest isEqualToString:item.sha256Base64 ?: @""]) {
+                    problem = [NSString stringWithFormat:@"%@：sha256 不符（计划 %@… 实际 %@…，来源 %@）",
+                               item.basename,
+                               [item.sha256Base64 substringToIndex:MIN((NSUInteger)16, item.sha256Base64.length)],
+                               [actualDigest substringToIndex:MIN((NSUInteger)16, actualDigest.length)],
+                               handle.origin ?: @"?"];
+                }
+            }
+        }
+
+        if (problem != nil) {
+            [self log:@"❌ %@", problem];
+            if (actualDigest.length > 0) {
+                [self log:@"   完整哈希：计划 %@ / 实际 %@", item.sha256Base64 ?: @"?", actualDigest];
+            }
+            [failures addObject:problem];
+            if (failures.count >= kCdnContentMismatchReportCap) {
+                [self log:@"（对不上的归档已达 %lu 个，先停下不再逐个检查）", (unsigned long)kCdnContentMismatchReportCap];
+                break;
+            }
+            continue;
+        }
+
+        verified++;
+        bytesDone += item.size;
+        self.archivesDone = verified;
+        self.compressedDone = bytesDone;
+        if (verified % 20 == 0) {
+            [self log:@"校验 %lu/%lu…（内存 %@）", (unsigned long)verified, (unsigned long)plan.items.count,
+                  CdnImporterResidentMemoryDescription()];
+            [self reportProgress:[NSString stringWithFormat:@"正在校验归档内容 %lu/%lu",
+                                  (unsigned long)verified, (unsigned long)plan.items.count] force:NO];
+        }
+    }
+
+    if (failures.count > 0) {
+        NSTimeInterval seconds = -[verifyStartedAt timeIntervalSinceNow];
+        [self log:@"内容校验没通过：先确认选的是不是 1.4.54 的 iOS 套装（common + medium + ios，共 634 个归档）。"];
+        [self log:@"常见原因：① 拿的是安卓那套分卷（没有 archive-ios-*，但 619 个同名归档会被算成不符）；"];
+        [self log:@"          ② 拿的是 1.4.55 / 1.4.56 的资源包；"];
+        [self log:@"          ③ 分卷没选齐 / 混了别的版本，tar 拼起来就整体错位。"];
+        [self log:@"以上都对仍想硬上，可以点面板「内容校验(开)」切到关再试（不推荐：可能写出半对半错的数据）。"];
+        NSMutableArray<NSString *> *details = [failures mutableCopy];
+        if (unreadable > 0) {
+            [details insertObject:[NSString stringWithFormat:@"其中 %lu 个是读不完（分卷被系统回收 / 内存吃紧，见日志）",
+                                  (unsigned long)unreadable] atIndex:0];
+        }
+        if (error != NULL) {
+            *error = CdnErrorWithDetails(CdnImporterErrorFormat, details,
+                                         @"内容校验失败：%lu 个归档与计划对不上（已核对 %lu 个，用时 %.1f 分钟）"
+                                         @"——这套数据不是 1.4.54 的 iOS 套装，未写 info.json、未动目标目录",
+                                         (unsigned long)failures.count, (unsigned long)verified, seconds / 60.0);
+        }
+        return NO;
+    }
+
+    [self log:@"内容校验通过：%lu/%lu 个归档 sha256 与计划一致（用时 %.1f 分钟，内存 %@）",
+          (unsigned long)verified, (unsigned long)plan.items.count, -[verifyStartedAt timeIntervalSinceNow] / 60.0,
+          CdnImporterResidentMemoryDescription()];
+    return YES;
 }
 
 - (nullable CdnImportResult *)cancelledResultWithError:(NSError **)error {
