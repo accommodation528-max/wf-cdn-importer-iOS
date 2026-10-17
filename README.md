@@ -76,8 +76,11 @@ dylib 在包内的位置由加载命令固定为 `@executable_path/Frameworks/Cd
 1. 点击悬浮球 → 选文件夹 / 选文件。输入为追加式：可分多次添加，按路径去重，支持撤销上次与清空选择。
 2. 预检（只读，不写盘），确认显示 `识别 634/634，缺 0`。
 3. 开始导入，保持游戏在前台。可取消；取消后已导入部分保留，重跑时会先清空目标目录。
+   开始前会先做一遍**内容校验**（逐包 sha256），全对才清目录解压。
 4. 终态为 `137820 个文件 / 10191161030 字节`，日志中出现写 `info.json` 与删除 4 个 partial。
-5. 结束游戏进程后重新打开，客户端不再下载资源。
+5. 结束游戏进程后重新打开，客户端不再下载资源。导入成功会写下标记
+   `<App Support>/CdnImporter/imported.json`，此后悬浮球只在资源缺失时才出现 ——
+   游戏自己补下载额外资源（必然留下 `partial_downloaded*`）不会再把它顶回来；想再导入点面板「悬浮球(强制)」。
 
 细节见 [`ios/importer/README.md`](ios/importer/README.md) 与 [`docs/使用说明.md`](docs/使用说明.md)。
 
@@ -95,12 +98,15 @@ dylib 在包内的位置由加载命令固定为 `@executable_path/Frameworks/Cd
 | 收尾文件 | `info.json`：`version 1.4.54`、`assetRecoveryInfo []`、`totalSize 10191161030`、`assetSizeKind fulfill` |
 | 平台层 | Android 的 `archive-android-*` 不参与 |
 
-校验强度：默认校验归档名、归档字节数与逐条目 CRC32；打开深度校验后额外校验整包 sha256（需二次读取，耗时约翻倍）。
+校验强度：**默认在解压之前逐包比一遍整包 sha256**（面板「内容校验(开)」；键 `CdnImporterVerifyContent`，没设过时回退历史键 `CdnImporterDeepVerify`，两个都没设即视为开）。因此阶段顺序是
+「索引输入 → 缺包检查 → 校验内容 → 解压导入 → 收尾」：任一归档对不上就中止，**不写 `info.json`、一个字节都不动目标目录**。
+关掉它能省一遍全量读取（约一半时间），代价是「名字对、字节数对、内容不对」要等到解压之后才发现
+（解压阶段仍有归档字节数与逐条目 CRC32 校验）。
 
 ## 测试与自检
 
 ```bash
-node tools/run-tests.cjs                 # 4 个测试文件：ZIP 解析护栏 / 计划一致性 / 静态自检 / 注入器
+node tools/run-tests.cjs                 # 5 个测试文件：ZIP 解析护栏 / 计划一致性 / 静态自检 / 注入器 / 行为守卫
 node tools/run-tests.cjs --filter inject # 只运行文件名含 inject 的测试
 node tools/run-tests.cjs --list          # 列出将运行的文件
 

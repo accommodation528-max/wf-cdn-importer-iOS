@@ -28,7 +28,7 @@
 | 解压顺序 | 严格按 `full.archive[]` 数组序 + diff 链顺序；**后解压的同名文件覆盖先解压的** |
 | 跳过规则 | 条目名以 `/` 结尾（目录）、`.empty`、`.hash` 结尾的条目不解压 |
 | 单条目校验 | 逐块累计 CRC32 与 zip 中央目录比对 |
-| 归档校验 | 来源字节数必须等于计划字节数；可选深度 sha256（base64，与计划表比对） |
+| 归档校验 | 来源字节数必须等于计划字节数；**解压前默认**逐包比整包 sha256（base64，与计划表比对；面板可关掉） |
 
 `info.json` 写入内容（客户端只读其中 `version` / `assetRecoveryInfo` / `totalSize` / `assetSizeKind` / `baseUrl`）：
 
@@ -148,10 +148,13 @@ node ios/importer/tools/inject-dylib.mjs --ipa step1.ipa --dylib CdnImporter.dyl
 1. 先把 634 个归档准备好并送到设备可访问的位置（见第 5 节）。
 2. 进游戏（导入器随进程加载，屏幕边缘会出现一个蓝色悬浮球「CDN」；拖动可换位置，位置记在 `NSUserDefaults`。
    默认贴右边；若检测到别的悬浮插件（见 4.1）则默认贴左边，并挂在**同层**）。
-   **资源已经完整时球不会出现**（导过一次之后就会这样）：判据与客户端 `isDownloaded()` / `isAssetComplete()`
-   同口径 —— `info.json` 版本 = 1.4.54、`assetRecoveryInfo` 为空、4 个 partial 都不在、`download/` 存在。
-   想再导入就删掉 `info.json`，或把 `NSUserDefaults` 的 `CdnImporterForceBall` 设为 `YES` 强制显示；
-   导入成功后球也会自动收起来（关掉面板那一刻），别误判成「注入失败」。
+   **导过一次之后球就不自动出现了**：判据是 `CdnImporterBallShouldHide()` ——
+   「**导入成功过且成果还在**」（`download/` 在、`info.json` 能解析、版本不早于计划目标 1.4.54）
+   **或**「资源本来就完整」（`assetRecoveryInfo` 为空 + 4 个 `partial_downloaded*` 都不在）。
+   关键点：游戏自己补下载时会留下 `partial_downloaded*`，而旧口径只看「资源是否完整」，
+   于是球会在游戏下载期间冒回来；现在决定权只在「导入成功过」这个事实上，不再被一次下载翻转。
+   想再导入：点面板 **「悬浮球(强制)」**（= `CdnImporterForceBall`），或删掉 `info.json`；
+   导入成功后球会在关掉面板那一刻收起来，别误判成「注入失败」。
 3. 点球打开面板 → **选文件夹**（推荐，一次授权整棵子树）或**选文件**。
    **每次选择都是「追加」**：iOS 的「文件」App 常常不给多选，所以可以一个一个加、也可以分几次把
    六个归档目录分别选进来，列表会累积（按路径自动去重，重复选同一个不会加两遍）。
@@ -161,13 +164,16 @@ node ios/importer/tools/inject-dylib.mjs --ipa step1.ipa --dylib CdnImporter.dyl
    权威识别以预检为准**（tar 分卷的成员、改名包、整包 zip 都要预检时才解析）。
 4. 点**预检**：只做索引与匹配，不动任何文件；会列出「识别到的归档数 / 缺失清单 / 目标目录现状 / 可用空间」。
    预检若报「缺失 M 个归档」，按缺的基名补齐后再预检，直到「识别 634 / 缺失 0」。
-   面板另有 **深度校验(开/关)**（切到「开」后每个归档会整包比一遍 sha256，导入时间约翻倍，见第 6 节）
-   与 **导出日志**（三条腿：整份日志进剪贴板、写一份到 `<容器>/Documents/CdnImporter.log`、再弹分享面板，见第 7 节）两个按钮。
+   预检**不做内容校验**（保持只读且快），日志会提醒「点『开始导入』时会先逐包比 sha256，全对才开始清目录解压」。
+   面板另有 **内容校验(开/关)**（默认「开」：解压前把每个归档整包比一遍 sha256，见第 6 节）、
+   **悬浮球(自动/强制)**（切到「强制」会清掉「导入成功」标记，让球一直留着方便再点「开始导入」）
+   与 **导出日志**（三条腿：整份日志进剪贴板、写一份到 `<容器>/Documents/CdnImporter.log`、再弹分享面板，见第 7 节）。
 5. 确认无误后点**开始导入**并保持游戏在前台（面板会自动禁用息屏）。进度条显示归档进度、已写文件数、
    压缩态已读字节与预估剩余时间；导入期间可**取消**（取消保留 partial 标记，游戏下次会自己走下载流）。
 6. 完成后面板显示终态统计。若显示 `137820 个文件 / 10191161030 字节` 即与权威终态完全一致；
    随后**重启游戏**（本工具不 hook 客户端启动逻辑，重启后客户端读 `info.json` 判定资源已就绪）。
-   导入成功后悬浮球会自动收起来（关掉面板那一刻就收）——这正是「资源已完整」的旁证。
+   导入成功会写下标记 `<App Support>/CdnImporter/imported.json`，关掉面板那一刻球就收起来，
+   之后不再自动出现（游戏自己补下载也不会把它顶回来）；想再导入点面板 **「悬浮球(强制)」**。
 
 > 输入列表只活在**本次游戏运行**里：游戏被杀掉/重启后要重新选（列表不落盘）。
 > 好处是不会因为上一次选漏了而悄悄沿用旧列表。
@@ -221,8 +227,16 @@ node ios/importer/tools/inject-dylib.mjs --ipa step1.ipa --dylib CdnImporter.dyl
 - **覆盖统计**：内部按「相对路径 → 已写字节」记账，覆盖同名文件时用 `新 - 旧` 修正终态总量，
   因此 `totalsMatch` 能真实反映终态是否等于权威值。
 - **条目级校验**：每个条目解压时逐块累计 CRC32，与 zip 中央目录比对；不符即中止且**不写 `info.json`**。
-- **深度校验**（面板开关 / `NSUserDefaults` 键 `CdnImporterDeepVerify`）：额外把整个归档文件的
-  sha256（base64）与计划表比对，代价是每个归档多读一遍（10.7GB）。
+- **内容校验**（面板「内容校验(开/关)」；键 `CdnImporterVerifyContent`，没设过时回退历史键
+  `CdnImporterDeepVerify`，两个都没设 ⇒ **默认开**）：**在解压之前**把整个归档文件的 sha256（base64）
+  与计划表逐个比对，所以阶段顺序是「索引输入 → 缺包检查 → 校验内容 → 解压导入 → 收尾」
+  （进度条阶段名多了「校验内容」，`CdnImportStageVerifying`）。任何一包对不上就中止，**不写 `info.json`、
+  一个字节都不动目标目录**：日志形如
+  `内容校验失败：N 个归档与计划对不上（已核对 M 个，用时 X 分钟）——这套数据不是 1.4.54 的 iOS 套装，未写 info.json、未动目标目录`，
+  明细最多点名 10 个归档（`xxx.zip：sha256 不符（计划 abcd… 实际 efgh…，来源 …）`）；
+  全对时写 `内容校验通过：634/634 个归档 sha256 与计划一致（用时 X 分钟，内存 …）`。
+  关掉能省一遍全量读取（约一半时间），代价是「名字对、字节数对、内容不对」要等到解压之后才发现
+  （解压阶段仍有归档字节数与逐条目 CRC32 校验）。预检（`dryRun`）**不做**内容校验，保持只读且快。
 - **zip-slip 防护**：条目名净化，拒绝绝对路径、`..`、`:`，写盘路径必须落在 `<dummy>/download/` 之内。
 - **半成品清理**：解压失败会删掉失败条目的半成品文件；成功的归档则保留（可断点重来）。
 
@@ -244,8 +258,9 @@ node ios/importer/tools/inject-dylib.mjs --ipa step1.ipa --dylib CdnImporter.dyl
   - 「识别到的归档数少于 634」：预检里会列出缺失基名，补齐后重新预检。
   - 导入中断后游戏开始下载：说明 partial 标记还在（取消是合法的），删掉 4 个 partial 或重新完成一次导入。
   - 悬浮球不出现：确认 dylib 注入成功（`otool -l worldflipper | grep -A2 LC_LOAD_DYLIB` 应能看到
-    `@executable_path/Frameworks/CdnImporter.dylib`）且已被重签。**先排除「资源已完整所以收起来了」**
-    （面板日志里会有「资源已完整（…），收起悬浮球」，此时删掉 `info.json` 或置 `CdnImporterForceBall=YES` 即可找回）。
+    `@executable_path/Frameworks/CdnImporter.dylib`）且已被重签。**先排除「已经导入过所以收起来了」**
+    （日志是 `[overlay] 收起悬浮球：已导入过（…），不再自动出现；想再导入点面板「悬浮球(强制)」`，
+    面板状态区另有一行 `悬浮球：…`）；此时点面板「悬浮球(强制)」，或删掉 `info.json` 即可找回。
   - 「失败：无法读取磁盘可用空间（…）」：这条报错在 v1.3 已修 —— 「清空目标目录」会把目录本身删掉，
     而 `attributesOfFileSystemForPath:` 对不存在的路径会直接报错，所以现在先重建目录再检查，并且检查前
     会向上找最近的已存在目录（日志里会写「注意：… 不存在，按最近的已存在目录统计可用空间：…」）。
@@ -268,7 +283,7 @@ node ios/importer/tools/inject-dylib.mjs --ipa step1.ipa --dylib CdnImporter.dyl
 node ios/importer/tools/lint-objc.mjs --stats      # ObjC 静态自检（括号/@interface↔@end 配对/声明↔实现）
 node ios/importer/tools/verify-plan.mjs --sha256   # 计划 vs 本地 CDN 全量核对（缺失/字节数/sha256/实体表对账）
 node ios/importer/tools/verify-plan.mjs --emit     # 重新生成 CdnImportPlan.generated.{h,m} 与 wanted-archives-ios.txt
-node tools/run-tests.cjs                            # 4 个测试文件（ZIP 护栏 / 计划一致性 / 静态自检 / 注入器）
+node tools/run-tests.cjs                            # 5 个测试文件（ZIP 护栏 / 计划一致性 / 静态自检 / 注入器 / 行为守卫）
 ```
 
 `verify-plan.mjs` 支持 `--cdn <归档目录>` / `--snapshot <path 快照>` / `--entities <csv>`；
@@ -306,12 +321,15 @@ node tools/run-tests.cjs                            # 4 个测试文件（ZIP �
   且窗口/根 VC/根视图类名含 `Overlay`/`SpLogin`/`Floating`/`Ball`/`Pass`。以后若有第三个悬浮插件既不用
   这些命名、又把等级压到 `StatusBar + 90` 以下，我们不会识别它（但也不会抢它的层：我们自己的窗口只在
   等级更低的对方不存在时才显示，且只到 1090）。
-- 资源完整时**默认不显示悬浮球**（用户要求：资源齐了就别再挡着屏幕）。三条复查路径保证它会自己回来：
-  装好窗口时、看门狗每 ≈30s、App 回到前台、以及关面板时；判据只看 `info.json` + 4 个 partial 的存在性，
-  不扫 137,820 个文件（那是 10GB 级 IO，不能每 30s 做一次）。所以要「强行再导一次」只有两个办法：
-  删掉 `info.json`，或把 `NSUserDefaults` 的 `CdnImporterForceBall` 设为 `YES`。
+- 导入成功过就**不再自动显示悬浮球**（用户要求：资源齐了就别再挡着屏幕）。复查时机：装好窗口时、
+  看门狗每 ≈30s、App 回到前台、以及关面板时；判据只看 `imported.json` + `info.json` + 4 个 partial 的
+  存在性，不扫 137,820 个文件（那是 10GB 级 IO，不能每 30s 做一次）。所以要「强行再导一次」只有两个办法：
+  点面板 **「悬浮球(强制)」**（= `NSUserDefaults` 的 `CdnImporterForceBall`），或删掉 `info.json`。
+- 为什么不再拿「资源是否完整」当判据：游戏自己补下载额外资源时必然留下 `partial_downloaded*`，
+  旧口径据此判定「不完整」，球就会在游戏下载期间冒回来；现在只有「导入成功过且成果还在」这个事实
+  能让球收起来，一次下载翻不动它。
 - 长循环的内存纪律（v1.4）：解压是唯一的长循环（十几万条目 × 256KB 读取），每个条目都套
-  `@autoreleasepool`；`CdnSHA256Base64OfSource`（深度校验读 10.7GB）按 1MB 分块排空。自检里有规则
+  `@autoreleasepool`；`CdnSHA256Base64OfSource`（内容校验读 10.7GB）按 1MB 分块排空。自检里有规则
   盯着这件事（`lint-objc.mjs`：调用 `extractEntry:` 却不含 `@autoreleasepool` 直接报错），
   防止以后改动时把池弄丢。
 - 输入源的读取容错（v1.4）：`CdnFileSource` 遇到 `EFAULT/EIO/ESTALE` 会按路径重开文件重试 3 次
@@ -332,7 +350,7 @@ node tools/run-tests.cjs                            # 4 个测试文件（ZIP �
 | `CdnArchiveIndex.{h,m}` | 把用户选择的输入识别成「计划基名 → 归档句柄」（散装 zip / tar 成员 / 整包 zip 成员） |
 | `CdnImportEngine.{h,m}` | 四阶段导入：索引 → 缺包检查 → 按计划顺序解压 → 写 `info.json` + 清 partial |
 | `CdnImporterOverlay.{h,m}` | 穿透式覆盖窗口 + 可拖动悬浮球 + 保活看门狗 + 与别的悬浮插件同层共存（4.1）+ 资源完整时自动收球 |
-| `CdnImporterPanelViewController.{h,m}` | 面板 UI：选文件夹/选文件（追加式，带去重与撤销/清空）/预检/开始/取消/关闭/深度校验开关/导出日志（三条腿） |
+| `CdnImporterPanelViewController.{h,m}` | 面板 UI：选文件夹/选文件（追加式，带去重与撤销/清空）/预检/开始/取消/关闭/内容校验开关/悬浮球(自动·强制)/导出日志（三条腿） |
 | `CdnImporterEntry.m` | `__attribute__((constructor))` 入口（非越狱线没有 MobileSubstrate 的 `%ctor`） |
 | `tools/verify-plan.mjs` + `tools/plan-lib.mjs` | 计划推导/核对/生成（Node，跨平台） |
 | `tools/inject-dylib.mjs` | 非越狱注入器（LC_LOAD_DYLIB + dylib 入 bundle，16 条断言） |

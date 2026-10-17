@@ -607,7 +607,9 @@ NSString *CdnImportStageName(CdnImportStage stage) {
     // 只在终态真的对上实体表口径时才记 —— 走「缺包也继续」硬凑完的那一次不算成功。
     // 标记写失败只记日志：资源已经就位，不该因为一个书签把这次导入判成失败。
     if (totalsMatch) {
-        NSString *markerStamp = [[ISO8601DateFormatter new] stringFromDate:[NSDate date]];
+        // 类名用 NSISO8601DateFormatter（ISO8601DateFormatter 只是它给 Swift 起的名字，
+        // ObjC 侧写 ISO8601DateFormatter 会 unknown receiver —— CI 第一轮就是这么挂的）。
+        NSString *markerStamp = [[NSISO8601DateFormatter new] stringFromDate:[NSDate date]];
         NSDictionary<NSString *, id> *marker = @{
             @"at": markerStamp ?: @"",
             @"version": plan.targetVersion ?: @"",
