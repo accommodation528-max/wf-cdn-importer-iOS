@@ -9,6 +9,7 @@
 #import "CdnArchiveIndex.h"
 #import "CdnImportEngine.h"
 #import "CdnImporterConfig.h"
+#import "CdnImporterOverlay.h"
 
 static const NSUInteger kCdnPanelMaxLogLines = 400;
 
@@ -41,6 +42,8 @@ static BOOL CdnPanelNameLooksLikeTar(NSString *name) {
 @property (nonatomic, strong) NSMutableSet<NSString *> *inputPaths;    ///< 路径去重
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSURL *> *scopedURLs;  ///< 已 start 过安全作用域的输入（撤销/清空时归还）
 @property (nonatomic, strong, nullable) NSArray<NSURL *> *lastBatchURLs;  ///< 供「撤销上次」
+/// 选择器本体要留个强引用：iOS 26 里 picker 一旦被释放，系统侧的「打开」回调会静默丢掉。
+@property (nonatomic, strong, nullable) UIDocumentPickerViewController *activePicker;
 @property (nonatomic) NSUInteger pickBatchCount;
 @property (nonatomic, strong, nullable) CdnImportEngine *engine;
 @property (nonatomic, strong, nullable) CdnImportResult *lastResult;
@@ -118,6 +121,7 @@ static BOOL CdnPanelNameLooksLikeTar(NSString *name) {
         @[@"撤销上次", @"handleUndoLastPick:"],
         @[@"清空选择", @"handleClearPicks:"],
         @[@"悬浮球(自动)", @"handleToggleForceBall:"],
+        @[@"从文档目录导入", @"handleImportFromDocuments:"],
     ];
     for (NSArray *spec in specs) {
         UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
@@ -381,25 +385,44 @@ static BOOL CdnPanelNameLooksLikeTar(NSString *name) {
     if (self.presentingViewController != nil || self.parentViewController != nil) {
         return self;
     }
+    // iOS 26 的坑：从我们自己的覆盖窗口（level = statusBar + 90、非 key）弹 UIDocumentPicker，
+    // 用户点「打开」后 delegate 可能一次都不回调 —— 界面看着正常，但等于没反应。
+    // 所以先排除自己的窗口，优先用 App 主窗口（key window）的顶层 VC 来 present。
+    UIWindow *overlayWindow = [CdnImporterOverlay overlayWindow];
     NSMutableArray<UIWindow *> *windows = [NSMutableArray array];
     for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
         if (![scene isKindOfClass:[UIWindowScene class]]) continue;
         [windows addObjectsFromArray:((UIWindowScene *)scene).windows];
     }
-    [windows sortUsingComparator:^NSComparisonResult(UIWindow *a, UIWindow *b) {
-        if (a.windowLevel == b.windowLevel) return NSOrderedSame;
-        return a.windowLevel > b.windowLevel ? NSOrderedAscending : NSOrderedDescending;
-    }];
+    UIViewController *keyController = nil;
+    UIViewController *fallback = nil;
     for (UIWindow *window in windows) {
         if (window.hidden || window.alpha < 0.01) continue;
+        if (window == overlayWindow) continue;
         UIViewController *controller = window.rootViewController;
         if (controller == nil) continue;
         while (controller.presentedViewController != nil) {
             controller = controller.presentedViewController;
         }
-        return controller;
+        if (window.isKeyWindow && keyController == nil) {
+            keyController = controller;
+        }
+        if (fallback == nil) {
+            fallback = controller;
+        }
     }
-    return nil;
+    UIViewController *chosen = keyController ?: fallback;
+    if (chosen != nil) {
+        UIWindow *hostWindow = chosen.view.window;
+        CdnImporterLog(@"[panel] 弹窗宿主：%@（窗口 %@ level=%.1f key=%@）",
+                       NSStringFromClass(chosen.class),
+                       hostWindow ? NSStringFromClass(hostWindow.class) : @"?",
+                       hostWindow ? hostWindow.windowLevel : 0.0,
+                       (hostWindow != nil && hostWindow.isKeyWindow) ? @"YES" : @"NO");
+    } else {
+        CdnImporterLog(@"[panel] 找不到可用的宿主任 VC（overlay=%p）", overlayWindow);
+    }
+    return chosen;
 }
 
 /// 用 cdn_presenter 弹窗；没有可用窗口时记一行日志（调用方自己决定还要不要兜底）。
@@ -409,7 +432,13 @@ static BOOL CdnPanelNameLooksLikeTar(NSString *name) {
         [self appendLog:[NSString stringWithFormat:@"⚠️ 没有可用的窗口来弹出「%@」", note]];
         return NO;
     }
-    [presenter presentViewController:controller animated:YES completion:nil];
+    if (presenter.presentedViewController != nil) {
+        [self appendLog:[NSString stringWithFormat:@"⚠️ 当前已有弹窗在显示，先关掉它再点「%@」", note]];
+        return NO;
+    }
+    [presenter presentViewController:controller animated:YES completion:^{
+        CdnImporterLog(@"[panel] 「%@」已显示（presenter=%@）", note, NSStringFromClass(presenter.class));
+    }];
     return YES;
 }
 
@@ -421,6 +450,7 @@ static BOOL CdnPanelNameLooksLikeTar(NSString *name) {
     picker.allowsMultipleSelection = NO;
     picker.shouldShowFileExtensions = YES;
     picker.delegate = self;
+    self.activePicker = picker;
     [self appendLog:@"选文件夹：进到放归档的目录后点右上角「打开」/「选取」即选中当前目录（结果会追加到输入列表）"];
     [self cdn_present:picker note:@"文件选择器"];
 }
@@ -431,11 +461,13 @@ static BOOL CdnPanelNameLooksLikeTar(NSString *name) {
     picker.allowsMultipleSelection = YES;
     picker.shouldShowFileExtensions = YES;
     picker.delegate = self;
+    self.activePicker = picker;
     [self appendLog:@"选文件：能多选就多选，不能多选就一个一个加（每次都追加到输入列表）"];
     [self cdn_present:picker note:@"文件选择器"];
 }
 
-- (void)documentPicker:(UIDocumentPickerViewController *)controller didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
+/// 把一批 URL 追加进输入列表（选择器回调、「从文档目录导入」共用）。
+- (void)appendInputURLs:(NSArray<NSURL *> *)urls {
     NSMutableArray<NSURL *> *added = [NSMutableArray array];
     NSUInteger duplicates = 0;
     for (NSURL *url in urls) {
@@ -471,8 +503,77 @@ static BOOL CdnPanelNameLooksLikeTar(NSString *name) {
     [self updateButtons];
 }
 
+- (void)documentPicker:(UIDocumentPickerViewController *)controller didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
+    CdnImporterLog(@"[panel] 选择器多选回调：%lu 个 URL（picker=%@）",
+                   (unsigned long)urls.count,
+                   controller != nil ? NSStringFromClass(controller.class) : @"?");
+    for (NSURL *url in urls) {
+        CdnImporterLog(@"[panel]   拿到 %@", url.path ?: url.absoluteString);
+    }
+    self.activePicker = nil;
+    [self appendInputURLs:urls];
+}
+
+/// 老回调（只带一个 URL）。iOS 26 选目录/单选时可能只走这条。
+- (void)documentPicker:(UIDocumentPickerViewController *)controller didPickDocumentAtURL:(NSURL *)url {
+    CdnImporterLog(@"[panel] 选择器单选回调：%@", url.path ?: url.absoluteString);
+    self.activePicker = nil;
+    if (url != nil) {
+        [self appendInputURLs:@[url]];
+    }
+}
+
 - (void)documentPickerWasCancelled:(UIDocumentPickerViewController *)controller {
+    CdnImporterLog(@"[panel] 选择器被取消（picker=%@）",
+                   controller != nil ? NSStringFromClass(controller.class) : @"?");
+    self.activePicker = nil;
     [self appendLog:@"文件选择已取消"];
+}
+
+/// 绕开系统选择器：直接扫 App 自己的 Documents / Caches，把归档文件加进来。
+/// 用法：用「文件」App（我的 iPhone → 本 App 的文件夹）或电脑端「文件共享」把分卷拷进来，再点这个。
+- (void)handleImportFromDocuments:(UIButton *)sender {
+    if (self.busy) return;
+    NSFileManager *fileManager = [NSFileManager defaultManager];
+    NSMutableArray<NSURL *> *found = [NSMutableArray array];
+    NSMutableArray<NSString *> *roots = [NSMutableArray array];
+    NSString *documents = CdnImporterDocumentsDirectory();
+    if (documents.length > 0) [roots addObject:documents];
+    NSString *caches = [NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES) firstObject];
+    if (caches.length > 0 && ![roots containsObject:caches]) [roots addObject:caches];
+
+    for (NSString *root in roots) {
+        NSURL *rootURL = [NSURL fileURLWithPath:root isDirectory:YES];
+        NSDirectoryEnumerator<NSURL *> *enumerator =
+            [fileManager enumeratorAtURL:rootURL
+              includingPropertiesForKeys:@[ NSURLIsRegularFileKey, NSURLFileSizeKey ]
+                                 options:(NSDirectoryEnumerationSkipsHiddenFiles |
+                                          NSDirectoryEnumerationSkipsPackageDescendants)
+                            errorHandler:nil];
+        NSUInteger seen = 0;
+        for (NSURL *url in enumerator) {
+            seen += 1;
+            if (seen > 5000) break;
+            NSString *name = url.lastPathComponent;
+            if (name.length == 0) continue;
+            if (!(CdnPanelNameLooksLikeTar(name) || CdnPanelNameLooksLikeZip(name))) continue;
+            if ([[url path] isEqualToString:CdnImporterLogPath()]) continue;
+            [found addObject:url];
+        }
+    }
+
+    [found sortUsingComparator:^NSComparisonResult(NSURL *a, NSURL *b) {
+        return [a.lastPathComponent compare:b.lastPathComponent options:NSNumericSearch];
+    }];
+    [self appendLog:[NSString stringWithFormat:@"扫描文档目录：%@（另外 %lu 个根），找到 %lu 个 tar/zip",
+                     documents.length > 0 ? documents : @"?",
+                     (unsigned long)(roots.count > 0 ? roots.count - 1 : 0),
+                     (unsigned long)found.count]];
+    if (found.count == 0) {
+        [self appendLog:@"（没找到。把 cn-cdn.tar.part.00…05 放进「文件」App →「我的 iPhone」→ 本 App 的文件夹，再点这个按钮；或者用上面的选择器）"];
+        return;
+    }
+    [self appendInputURLs:found];
 }
 
 - (void)handleUndoLastPick:(UIButton *)sender {

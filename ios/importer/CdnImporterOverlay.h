@@ -19,6 +19,11 @@ NS_ASSUME_NONNULL_BEGIN
 
 - (void)setBallVisible:(BOOL)visible;
 
+/// 悬浮层自己的那块覆盖窗口。
+/// 面板要弹系统 UI（UIDocumentPicker / UIActivityViewController）时必须避开它：
+/// 从非 key 的覆盖窗口弹 UIDocumentPicker，在 iOS 26 上会出现「点了『打开』但 delegate 不回调」。
++ (nullable UIWindow *)overlayWindow;
+
 @end
 
 NS_ASSUME_NONNULL_END

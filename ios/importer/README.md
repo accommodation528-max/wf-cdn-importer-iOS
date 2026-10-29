@@ -66,9 +66,31 @@
   代价是每次启动客户端仍会向服务器要 `/asset/get_path` 之类的接口来拿「服务器版本」——所以要么跑本仓库的
   自建服务（`npm run dev` / `启动CN服-8001.bat`），要么用主项目/交付包里的改址脚本（`patch-ipa.mjs`，不在本仓库）把域名改到自建服务。
 
-## 2. 构建（Windows 上编不了，必须 macOS）
+## 2. 构建（三种方式：WSL + theos / CI / macOS）
 
-### 2.1 走 CI（推荐）
+### 2.1 本地编译（WSL + theos，推荐）
+
+Windows 上不需要 macOS：WSL 里装好 theos，一条命令出 dylib。
+
+```bash
+# WSL 内（Ubuntu），仓库在 /mnt/d/... 下也一样能跑
+cd /path/to/wf-cdn-importer
+bash ios/importer/tools/build-wsl.sh            # release 构建；加 --debug 出带符号版本
+# 产物默认在 $PWD/out/CdnImporter.dylib
+```
+
+脚本做的事：把 `ios/importer/*.{h,m}` 拷进临时目录 → 生成一份最小 `Makefile`
+（`ARCHS = arm64`、`TARGET = iphone:clang:latest:14.0`、`-fobjc-arc`、
+`-Wl,-install_name,@executable_path/Frameworks/CdnImporter.dylib`）→ `make FINALPACKAGE=1`
+→ 把 `.theos/obj/CdnImporter.dylib` 拷到 `OUT`，并打印字节数、sha256 与 `otool -L` 依赖。
+
+- 环境变量：`THEOS`（默认 `$HOME/theos`）、`SRC`（默认 `ios/importer`）、`OUT`（默认 `$PWD/out`）、`BUILD`（中间目录）。
+- 和 CI 产物**不是同一份字节**：本地 theos 用 clang-11 + iPhoneOS 16.5 SDK，CI 用 Xcode 的 clang + 最新 SDK，
+  所以体积与 sha256 不同；两者功能等价，导入逻辑完全一致。
+- 坑：`-install_name` 必须走 `-Wl,` 前缀（`-Wl,-install_name,@executable_path/Frameworks/CdnImporter.dylib`）。
+  直接把 `-install_name,<path>` 交给 clang-11 会报 `unknown argument: '-install_name,...'`。
+
+### 2.2 走 CI（没有 WSL 时用）
 
 `.github/workflows/ios-importer.yml`：`workflow_dispatch` 手动派发，或向 `ios/importer/**` push 时自动跑。
 
@@ -99,7 +121,7 @@
 - 派发时可传 `patch_base`（写进 `info.json` 的 `baseUrl`；默认是 hygiene 占位地址 `http://192.168.1.10:8001/patch/cn/`，
   真实局域网地址只在派发参数里传，不要写进仓库文件）。
 
-### 2.2 本地 Mac 手编
+### 2.3 本地 Mac 手编
 
 ```bash
 SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
@@ -354,6 +376,8 @@ node tools/run-tests.cjs                            # 5 个测试文件（ZIP �
 | `CdnImporterEntry.m` | `__attribute__((constructor))` 入口（非越狱线没有 MobileSubstrate 的 `%ctor`） |
 | `tools/verify-plan.mjs` + `tools/plan-lib.mjs` | 计划推导/核对/生成（Node，跨平台） |
 | `tools/inject-dylib.mjs` | 非越狱注入器（LC_LOAD_DYLIB + dylib 入 bundle，16 条断言） |
+| `tools/build-wsl.sh` | 在 WSL + theos 里编译 dylib（一条命令出件，见 §2.1） |
+| `tools/ipa_tools.py` | IPA 工具：改 Info.plist 键、核对注入结果（条目/CRC/LC_LOAD_DYLIB/内嵌 dylib 哈希） |
 | `tools/make-mini-ipa.mjs` | 合成迷你 IPA（CI 冒烟与测试用，不依赖官方包） |
 | `tools/build-tar.mjs` | 把归档打成分卷 tar（便于传输），自带回读校验 |
 | `tools/lint-objc.mjs` | ObjC 静态自检 |

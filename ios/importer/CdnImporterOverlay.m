@@ -197,6 +197,10 @@ static BOOL CdnWindowLooksLikeFloatingLayer(UIWindow *window, UIWindow *ownWindo
     [[NSNotificationCenter defaultCenter] removeObserver:self];
 }
 
++ (nullable UIWindow *)overlayWindow {
+    return [CdnImporterOverlay sharedOverlay].window;
+}
+
 #pragma mark - 安装
 
 - (void)install {

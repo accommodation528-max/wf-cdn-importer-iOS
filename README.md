@@ -52,7 +52,12 @@ release（公开仓库，匿名可下载）：
 https://github.com/NSDelta/wf-cdn-importer-iOS/releases/download/cdn-importer-latest/CdnImporter.dylib
 ```
 
-其它途径：Actions artifact（需登录），或本地编译（编译命令见 CI 一节）。
+其它途径：
+
+- **本地编译（WSL + theos，不开 macOS）**：`bash ios/importer/tools/build-wsl.sh`，产物在 `out/CdnImporter.dylib`（详见 [`ios/importer/README.md` §2.1](ios/importer/README.md)）。
+- Actions artifact（需登录）。
+
+本地 theos 版与 release 里的 CI 版**不是同一份字节**（编译器与 SDK 不同），功能等价，任选其一即可。
 
 ### 2. 注入 IPA
 
