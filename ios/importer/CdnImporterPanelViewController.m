@@ -44,6 +44,11 @@ static BOOL CdnPanelNameLooksLikeTar(NSString *name) {
 @property (nonatomic, strong, nullable) NSArray<NSURL *> *lastBatchURLs;  ///< 供「撤销上次」
 /// 选择器本体要留个强引用：iOS 26 里 picker 一旦被释放，系统侧的「打开」回调会静默丢掉。
 @property (nonatomic, strong, nullable) UIDocumentPickerViewController *activePicker;
+/// 弹系统弹窗期间被临时降级的悬浮层窗口：覆盖窗口 level 高于普通窗口，iOS 16+ 上会把
+/// 选择器上的点击吃掉（界面看着正常、其实点不到），所以弹之前先把它压到 App 窗口之下。
+@property (nonatomic, strong, nullable) UIWindow *suspendedOverlayWindow;
+@property (nonatomic) CGFloat suspendedOverlayLevel;
+@property (nonatomic) BOOL activeModalDemotedOverlay;
 @property (nonatomic) NSUInteger pickBatchCount;
 @property (nonatomic, strong, nullable) CdnImportEngine *engine;
 @property (nonatomic, strong, nullable) CdnImportResult *lastResult;
@@ -377,6 +382,33 @@ static BOOL CdnPanelNameLooksLikeTar(NSString *name) {
 
 #pragma mark - 弹窗（先找对「由谁来 present」）
 
+/// 弹系统弹窗（文件选择器 / 分享面板）之前把我们的悬浮层压到 App 窗口之下。
+/// 覆盖窗口的 windowLevel 是 statusBar + 90，比普通窗口高；iOS 16 起它会稳稳压住
+/// 系统选择器，用户点哪儿都点不到（面板看似正常、回调一次都不来）。降级期间悬浮球
+/// 会短暂看不见，弹窗收起后立刻恢复。
+- (void)cdn_suspendOverlayForModal {
+    if (self.activeModalDemotedOverlay) return;
+    UIWindow *overlay = [CdnImporterOverlay overlayWindow];
+    if (overlay == nil) return;
+    self.suspendedOverlayWindow = overlay;
+    self.suspendedOverlayLevel = overlay.windowLevel;
+    overlay.windowLevel = UIWindowLevelNormal - 1.0;
+    self.activeModalDemotedOverlay = YES;
+    CdnImporterLog(@"[panel] 悬浮层临时降到 %.1f（原 %.1f）给系统弹窗让路",
+                   overlay.windowLevel, self.suspendedOverlayLevel);
+}
+
+/// 弹窗结束（选中 / 取消 / 失败）时把悬浮层恢复回原来的层级。
+- (void)cdn_restoreOverlayAfterModal {
+    if (!self.activeModalDemotedOverlay) return;
+    UIWindow *overlay = self.suspendedOverlayWindow;
+    self.suspendedOverlayWindow = nil;
+    self.activeModalDemotedOverlay = NO;
+    if (overlay == nil) return;
+    overlay.windowLevel = self.suspendedOverlayLevel;
+    CdnImporterLog(@"[panel] 悬浮层恢复 level=%.1f", overlay.windowLevel);
+}
+
 /// 面板的 view 是直接 addSubview 到容器上的（同层共存时还挂在登录插件的窗口里），
 /// 面板 VC 自己并不在 VC 层级里 —— 直接 [self presentViewController:] 有时会被 UIKit
 /// 静默丢掉（分享面板尤其明显：点了没反应、日志里也只有一行「导出日志：…」）。
@@ -426,6 +458,9 @@ static BOOL CdnPanelNameLooksLikeTar(NSString *name) {
 }
 
 /// 用 cdn_presenter 弹窗；没有可用窗口时记一行日志（调用方自己决定还要不要兜底）。
+/// iOS 16+ 的两个坑都在这里兜：①覆盖窗口抢点击 → 先把悬浮层降级；②present 被静默丢弃
+/// （宿主任 VC 不在窗口层级里）→ 0.8 秒后复查 presentingViewController，没挂上就换
+/// 悬浮窗口自己的 rootViewController 再弹一次，并把两次结果都写进日志。
 - (BOOL)cdn_present:(UIViewController *)controller note:(NSString *)note {
     UIViewController *presenter = [self cdn_presenter];
     if (presenter == nil) {
@@ -436,9 +471,39 @@ static BOOL CdnPanelNameLooksLikeTar(NSString *name) {
         [self appendLog:[NSString stringWithFormat:@"⚠️ 当前已有弹窗在显示，先关掉它再点「%@」", note]];
         return NO;
     }
+    [self cdn_suspendOverlayForModal];
     [presenter presentViewController:controller animated:YES completion:^{
         CdnImporterLog(@"[panel] 「%@」已显示（presenter=%@）", note, NSStringFromClass(presenter.class));
     }];
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        __strong typeof(weakSelf) self = weakSelf;
+        if (self == nil) return;
+        if (controller.presentingViewController != nil) {
+            CdnImporterLog(@"[panel] 「%@」已挂到 %@ 上",
+                           note, NSStringFromClass(controller.presentingViewController.class));
+            return;
+        }
+        UIWindow *overlay = [CdnImporterOverlay overlayWindow];
+        UIViewController *retryHost = overlay.rootViewController;
+        CdnImporterLog(@"[panel] 「%@」没挂上（presenter=%@ 被静默丢弃），改用悬浮窗口宿主=%@",
+                       note, NSStringFromClass(presenter.class),
+                       retryHost != nil ? NSStringFromClass(retryHost.class) : @"?");
+        if (retryHost == nil || retryHost.presentedViewController != nil) {
+            [self appendLog:[NSString stringWithFormat:@"⚠️ 「%@」没能弹出来，换宿主也失败", note]];
+            [self cdn_restoreOverlayAfterModal];
+            return;
+        }
+        [retryHost presentViewController:controller animated:YES completion:^{
+            CdnImporterLog(@"[panel] 「%@」已显示（retry presenter=%@）", note, NSStringFromClass(retryHost.class));
+        }];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            if (controller.presentingViewController == nil) {
+                CdnImporterLog(@"[panel] 「%@」二次尝试仍未挂上，放弃并恢复悬浮层", note);
+                [self cdn_restoreOverlayAfterModal];
+            }
+        });
+    });
     return YES;
 }
 
@@ -511,6 +576,7 @@ static BOOL CdnPanelNameLooksLikeTar(NSString *name) {
         CdnImporterLog(@"[panel]   拿到 %@", url.path ?: url.absoluteString);
     }
     self.activePicker = nil;
+    [self cdn_restoreOverlayAfterModal];
     [self appendInputURLs:urls];
 }
 
@@ -518,6 +584,7 @@ static BOOL CdnPanelNameLooksLikeTar(NSString *name) {
 - (void)documentPicker:(UIDocumentPickerViewController *)controller didPickDocumentAtURL:(NSURL *)url {
     CdnImporterLog(@"[panel] 选择器单选回调：%@", url.path ?: url.absoluteString);
     self.activePicker = nil;
+    [self cdn_restoreOverlayAfterModal];
     if (url != nil) {
         [self appendInputURLs:@[url]];
     }
@@ -527,6 +594,7 @@ static BOOL CdnPanelNameLooksLikeTar(NSString *name) {
     CdnImporterLog(@"[panel] 选择器被取消（picker=%@）",
                    controller != nil ? NSStringFromClass(controller.class) : @"?");
     self.activePicker = nil;
+    [self cdn_restoreOverlayAfterModal];
     [self appendLog:@"文件选择已取消"];
 }
 
@@ -743,6 +811,14 @@ static BOOL CdnPanelNameLooksLikeTar(NSString *name) {
                                                                               applicationActivities:nil];
         activity.popoverPresentationController.sourceView = sender;
         activity.popoverPresentationController.sourceRect = sender.bounds;
+        // 分享面板同属系统弹窗：先降级悬浮层，收起后恢复。
+        [self cdn_suspendOverlayForModal];
+        __weak typeof(self) weakSelf = self;
+        activity.completionWithItemsHandler = ^(UIActivityType _Nullable activityType, BOOL completed,
+                                                NSArray * _Nullable returnedItems, NSError * _Nullable activityError) {
+            __strong typeof(weakSelf) self = weakSelf;
+            [self cdn_restoreOverlayAfterModal];
+        };
         [presenter presentViewController:activity animated:YES completion:nil];
         [self appendLog:[NSString stringWithFormat:@"导出日志：%@（分享面板由 %@ 弹出）",
                          path, NSStringFromClass([presenter class])]];
