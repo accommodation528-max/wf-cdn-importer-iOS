@@ -393,8 +393,10 @@ static BOOL CdnPanelNameLooksLikeTar(NSString *name) {
     self.suspendedOverlayWindow = overlay;
     self.suspendedOverlayLevel = overlay.windowLevel;
     overlay.windowLevel = UIWindowLevelNormal - 1.0;
+    // 双保险：窗口层级降到底之后再把交互关掉，确保系统选择器的触摸不会被我们截走。
+    overlay.userInteractionEnabled = NO;
     self.activeModalDemotedOverlay = YES;
-    CdnImporterLog(@"[panel] 悬浮层临时降到 %.1f（原 %.1f）给系统弹窗让路",
+    CdnImporterLog(@"[panel] 悬浮层临时降到 %.1f（原 %.1f）、交互关闭，给系统弹窗让路",
                    overlay.windowLevel, self.suspendedOverlayLevel);
 }
 
@@ -406,7 +408,8 @@ static BOOL CdnPanelNameLooksLikeTar(NSString *name) {
     self.activeModalDemotedOverlay = NO;
     if (overlay == nil) return;
     overlay.windowLevel = self.suspendedOverlayLevel;
-    CdnImporterLog(@"[panel] 悬浮层恢复 level=%.1f", overlay.windowLevel);
+    overlay.userInteractionEnabled = YES;
+    CdnImporterLog(@"[panel] 悬浮层恢复 level=%.1f、交互恢复", overlay.windowLevel);
 }
 
 /// 面板的 view 是直接 addSubview 到容器上的（同层共存时还挂在登录插件的窗口里），

@@ -69,6 +69,29 @@ static BOOL CdnWindowLooksLikeFloatingLayer(UIWindow *window, UIWindow *ownWindo
 
 #pragma mark - 穿透宿主 VC
 
+/// 是否有视图控制器正弹着系统界面（文档选择器 / 分享面板 / 相册 / 相机……）。
+///
+/// iOS 16 起这些系统界面会自建窗口，并且不再容忍上面压着更高层级的窗口：我们的覆盖层
+/// 一旦把命中测试截走，屏幕上就只剩悬浮球能点，选择器收不到任何触摸（玩家报的
+/// 「点了选文件夹之后整个界面点不动」）。所以只要有系统弹窗在，整层直接让路。
+static BOOL CdnImporterAnyModalPresented(void) {
+    NSMutableArray<UIWindow *> *windows = [NSMutableArray array];
+    for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+        if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+        [windows addObjectsFromArray:((UIWindowScene *)scene).windows];
+    }
+    [windows addObjectsFromArray:[UIApplication sharedApplication].windows];
+    for (UIWindow *window in windows) {
+        if (window.isHidden) continue;
+        UIViewController *controller = window.rootViewController;
+        while (controller != nil) {
+            if (controller.presentedViewController != nil) return YES;
+            controller = controller.presentedViewController;
+        }
+    }
+    return NO;
+}
+
 /// 命中自身时返回 nil，让触摸继续传给下层（游戏）窗口；子视图（球 / 面板）正常命中。
 @interface CdnImporterPassthroughView : UIView
 @end
@@ -76,6 +99,9 @@ static BOOL CdnWindowLooksLikeFloatingLayer(UIWindow *window, UIWindow *ownWindo
 @implementation CdnImporterPassthroughView
 
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    if (CdnImporterAnyModalPresented()) {
+        return nil;
+    }
     UIView *hit = [super hitTest:point withEvent:event];
     return hit == self ? nil : hit;
 }
