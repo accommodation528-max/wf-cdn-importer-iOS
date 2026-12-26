@@ -102,18 +102,18 @@ bash ios/importer/tools/build-wsl.sh            # release 构建；加 --debug �
   与 `inject-smoke`（注入断言条数）。**从运行页下载 `CdnImporter-dylib` artifact 即得可侧载的 dylib**。
 - 同一次构建还会把 dylib 发到 **release 滚动标签 `cdn-importer-latest`**（`gh release upload --clobber`），
   因为 release 资产对公开仓库**匿名可取**，而 artifact 下载必须带 token。稳定直链：
-  `https://github.com/NSDelta/wf-cdn-importer-iOS/releases/download/cdn-importer-latest/CdnImporter.dylib`
+  `https://github.com/accommodation528-max/wf-cdn-importer-iOS/releases/download/cdn-importer-latest/CdnImporter.dylib`
   （同目录还挂着 `clang.log` 与 `inject-report.json`）。
 - **兜底通道（不依赖 release 写权限）**：同一次构建还会用同一个 token 把产物提交到一次性分支
   `cdn-artifacts/<run_id>`，`raw` 直链无需任何凭据即可下载，且 `run_id` 保证不会命中 CDN 缓存：
   ```
-  https://raw.githubusercontent.com/NSDelta/wf-cdn-importer-iOS/cdn-artifacts/<run_id>/CdnImporter.dylib
+  https://raw.githubusercontent.com/accommodation528-max/wf-cdn-importer-iOS/cdn-artifacts/<run_id>/CdnImporter.dylib
   # 同分支：clang.log / inject-report.json / meta.txt（含 dylib 字节数与 sha256）
   ```
   该分支与 `ci-diag/*` 一样滚动清理（新的一次构建会删掉旧的），所以**取到就本地保存**。
   命令行取回（不需要 token、不需要 SSH 私钥）：
   ```bash
-  curl -fLO https://raw.githubusercontent.com/NSDelta/wf-cdn-importer-iOS/cdn-artifacts/<run_id>/CdnImporter.dylib
+  curl -fLO https://raw.githubusercontent.com/accommodation528-max/wf-cdn-importer-iOS/cdn-artifacts/<run_id>/CdnImporter.dylib
   shasum -a 256 CdnImporter.dylib   # 与 meta.txt 里的 dylib_sha256 对照
   ```
   注：**SSH 密钥不能用来下载 artifact/release**——SSH 只对 `git` 传输生效，artifact 与 release 走 HTTPS

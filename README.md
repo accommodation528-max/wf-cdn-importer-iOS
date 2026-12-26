@@ -49,7 +49,7 @@ docs/                  使用说明 / 注入说明 / 验收清单
 release（公开仓库，匿名可下载）：
 
 ```
-https://github.com/NSDelta/wf-cdn-importer-iOS/releases/download/cdn-importer-latest/CdnImporter.dylib
+https://github.com/accommodation528-max/wf-cdn-importer-iOS/releases/download/cdn-importer-latest/CdnImporter.dylib
 ```
 
 其它途径：
