@@ -5,8 +5,8 @@ StarPoint CN 是世界弹射物语(World Flipper)CN(雷霆 Leiting)版本的服�
 
 ## 许可
 
-- 本仓库以 **GPL-3.0-or-later** 许可发布(见 `LICENSE` 文件)。
-- 本项目派生自 GPL-3.0 的上游 [Duosion/starpoint](https://github.com/Duosion/starpoint),按 GPL copyleft 要求保持同一许可。
+- 本仓库以 **MIT + NO CLAUDE License (MITNC-1.0)** 许可发布(见 `LICENSE` 文件,SPDX: `LicenseRef-MITNC-1.0`)。
+- 除 Anthropic, PBC 及其关联方等 Excluded Party 外,任何个人或实体都可自由使用、修改、合并、发布、分发、再许可与销售;对 Excluded Party 不授予任何权利(含文本与数据挖掘,见 `LICENSE` 第 2 节)。
 
 ## 归属 / 上游
 

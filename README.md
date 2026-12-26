@@ -165,6 +165,8 @@ dylib 内嵌的 `baseUrl` 只写入 `info.json`，客户端仅在资源恢复（
 
 ## 许可
 
-GPLv3，见 [LICENSE](LICENSE) 与 [NOTICE](NOTICE)。
+MIT + NO CLAUDE License (MITNC-1.0)（SPDX：`LicenseRef-MITNC-1.0`），见 [LICENSE](LICENSE) 与 [NOTICE](NOTICE)。
+
+除 Anthropic, PBC 及其关联方（Excluded Party）外，任何人都可以自由使用、修改、分发与再许可；对 Excluded Party 不授予任何权利（含文本与数据挖掘）。NC 指 “No Claude”，不是 “Non-Commercial”。
 
 仅用于自建服务器、离线备份与逆向研究；请自备正版客户端与自己的 CDN 数据，不要分发游戏资源。
