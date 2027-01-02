@@ -1,0 +1,5 @@
+run=53277969611
+sha=70b7b305452d57bedf467f13082d753978b30865
+patch_base=http://192.168.1.10:8001/patch/cn/
+dylib_bytes=470336
+dylib_sha256=92d8a01101dc4eb2c30c98aa0cab8582bc99cf01f20bf21ce43fcc8451bdbaa1
