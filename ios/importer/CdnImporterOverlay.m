@@ -128,6 +128,32 @@ static BOOL CdnImporterAnyModalPresented(void) {
 
 @end
 
+#pragma mark - 覆盖窗口
+
+/// 自己那块覆盖窗口。空处命中窗口自身时返回 nil，让 UIKit 把触摸继续交给下层的游戏窗口。
+///
+/// 只在根视图（CdnImporterPassthroughView）上做穿透是不够的：UIWindow.hitTest: 在所有子视图
+/// 都不认领这次触摸时会**返回窗口自己**，UIKit 于是把触摸算给覆盖窗口，下面的游戏一个事件都
+/// 收不到。真机表现就是「导入完成、退出导入面板之后，整个界面点不动」——那时候球被收起、
+/// 面板也关了，屏幕上只剩这块没有内容的透明窗口还压在游戏上面。用户报的「层太高了」就是它。
+/// 两道保险：这里命中窗口自身返回 nil；另外没有内容时 syncHostWindow 把整块窗口 hidden 掉。
+@interface CdnImporterOverlayWindow : UIWindow
+@end
+
+@implementation CdnImporterOverlayWindow
+
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    UIView *hit = [super hitTest:point withEvent:event];
+    return hit == self ? nil : hit;
+}
+
+/// 覆盖窗口不抢 key：抢了会把游戏窗口的 key 状态来回折腾（退出游戏自己的弹窗后可能不再收键盘/触摸）。
+- (BOOL)canBecomeKeyWindow {
+    return NO;
+}
+
+@end
+
 #pragma mark - 悬浮球
 
 @interface CdnImporterBallView : UIView
@@ -173,6 +199,14 @@ static BOOL CdnImporterAnyModalPresented(void) {
 @property (nonatomic) BOOL completenessHidesBall;
 /// 看门狗每 2s 一跳，攒够 15 跳（≈30s）复查一次资源完整度。
 @property (nonatomic) NSUInteger watchdogTicks;
+/// 正在给系统弹窗让路：为 YES 时 syncHostWindow 不再把窗口层级抬回去（否则弹窗一出现，
+/// UIWindowDidBecomeKey / 看门狗就会把我们重新抬到选择器上面，用户看到的还是被面板盖住）。
+@property (nonatomic) BOOL modalSuspended;
+/// 让路时被降级的窗口及各自原来的层级（自己的窗口 + 同层宿主窗口可能都在里面）。
+@property (nonatomic, copy, nullable) NSArray<UIWindow *> *suspendedWindows;
+@property (nonatomic, copy, nullable) NSArray<NSNumber *> *suspendedLevels;
+/// 看门狗连续发现「没有系统弹窗在显示」的跳数（≥3 就自动恢复悬浮层）。
+@property (nonatomic) NSUInteger modalAbsentTicks;
 @end
 
 @implementation CdnImporterOverlay
@@ -272,10 +306,15 @@ static BOOL CdnImporterAnyModalPresented(void) {
     [self.watchdog invalidate];
     self.watchdog = nil;
 
-    UIWindow *window = [[UIWindow alloc] initWithWindowScene:scene];
+    UIWindow *window = [[CdnImporterOverlayWindow alloc] initWithWindowScene:scene];
     window.windowLevel = UIWindowLevelStatusBar + kCdnOverlayLevelOffset;
     window.backgroundColor = [UIColor clearColor];
     window.rootViewController = [[CdnImporterPassthroughViewController alloc] init];
+    if (self.modalSuspended) {
+        // 重建窗口发生在系统弹窗让路期间：别再按默认高等级建出来盖住弹窗
+        window.windowLevel = UIWindowLevelNormal - 1.0;
+        window.userInteractionEnabled = NO;
+    }
     window.hidden = NO;
 
     self.window = window;
@@ -390,12 +429,38 @@ static BOOL CdnImporterAnyModalPresented(void) {
         }
     }
 
-    // 自己的窗口：同层时整体收起来（不留多余透明窗口）；用自己的窗口时显示出来、等级低于对方悬浮层
-    self.window.hidden = shared;
-    if (!shared) {
+    // 自己的窗口：同层时整体收起来（不留多余透明窗口）；用自己的窗口时显示出来、等级低于对方悬浮层。
+    // 注意：系统弹窗让路期间（modalSuspended）不许把层级抬回去 —— 选择器一出现就会触发
+    // UIWindowDidBecomeKey，看门狗也每 2s 调一次本方法，之前就是这样把降级瞬间撤销掉的。
+    if (!shared && !self.modalSuspended) {
         [self.window setWindowLevel:UIWindowLevelStatusBar + kCdnOverlayLevelOffset];
     }
+    [self updateOwnWindowVisibility];
     [self layoutBall];
+}
+
+/// 自己的窗口此刻要不要露面：
+///   · 跟别人同层（球挂在别的悬浮层里）→ 整体收起，不留多余透明窗口；
+///   · 既没显示球、也没开面板 → 也收起（没有内容就别压在游戏上面）。
+/// 这是「导入完退出面板后无法触控」的最硬一道保证：空窗口就算命中测试写对了也不该留在屏幕上。
+/// 球回来 / 面板打开时会立刻重新显示；看门狗每 2s 也会复查一次。
+- (void)updateOwnWindowVisibility {
+    if (self.window == nil) {
+        return;
+    }
+    BOOL shared = (self.ball.superview != nil && self.ball.superview != self.window);
+    BOOL panelOpen = (self.panel != nil && self.panel.view != nil &&
+                      !self.panel.view.hidden && self.panel.view.superview != nil);
+    BOOL ballShown = (self.ball != nil && !self.ball.hidden);
+    BOOL shouldHide = shared || (!panelOpen && !ballShown);
+    if (self.window.hidden != shouldHide) {
+        self.window.hidden = shouldHide;
+        CdnImporterLog(@"[overlay] 覆盖窗口%@（同层=%@ 球=%@ 面板=%@）",
+                       shouldHide ? @"收起" : @"显示",
+                       shared ? @"是" : @"否",
+                       ballShown ? @"显示" : @"隐藏",
+                       panelOpen ? @"显示" : @"关闭");
+    }
 }
 
 - (void)layoutBall {
@@ -461,6 +526,85 @@ static BOOL CdnImporterAnyModalPresented(void) {
         return;
     }
     self.ball.hidden = !visible;
+    [self updateOwnWindowVisibility];
+}
+
+#pragma mark - 给系统弹窗让路
+
+/// 弹系统弹窗时要降级的窗口：自己的覆盖窗口，以及球 / 面板此刻实际所在的窗口。
+/// 同层共存时（登录插件在场）球和面板都挂在对方的窗口里（level = statusBar + 100），
+/// 只降自己的窗口根本没用 —— 直接表现就是「选择器被面板盖住、点不到」。
+- (NSArray<UIWindow *> *)modalWindows {
+    NSMutableArray<UIWindow *> *windows = [NSMutableArray array];
+    void (^add)(UIWindow *) = ^(UIWindow *window) {
+        if (window == nil) return;
+        if ([windows containsObject:window]) return;
+        [windows addObject:window];
+    };
+    add(self.window);
+    add(self.ball.superview.window);
+    add(self.panel.view.superview.window);
+    return windows;
+}
+
+- (void)suspendForSystemModal {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self suspendForSystemModal];
+        });
+        return;
+    }
+    if (self.modalSuspended) return;
+    NSArray<UIWindow *> *windows = [self modalWindows];
+    if (windows.count == 0) return;
+    NSMutableArray<NSNumber *> *levels = [NSMutableArray array];
+    for (UIWindow *window in windows) {
+        [levels addObject:@(window.windowLevel)];
+    }
+    self.suspendedWindows = windows;
+    self.suspendedLevels = levels;
+    self.modalSuspended = YES;
+    NSMutableArray<NSString *> *parts = [NSMutableArray array];
+    NSUInteger index = 0;
+    for (UIWindow *window in windows) {
+        window.windowLevel = UIWindowLevelNormal - 1.0;
+        window.userInteractionEnabled = NO;
+        [parts addObject:[NSString stringWithFormat:@"%@ %.1f→%.1f",
+                          NSStringFromClass(window.class), levels[index].doubleValue, window.windowLevel]];
+        index++;
+    }
+    CdnImporterLog(@"[overlay] 给系统弹窗让路：%lu 块窗口降级（%@）",
+                   (unsigned long)windows.count, [parts componentsJoinedByString:@"，"]);
+}
+
+- (void)resumeAfterSystemModal {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self resumeAfterSystemModal];
+        });
+        return;
+    }
+    if (!self.modalSuspended) return;
+    NSArray<UIWindow *> *windows = self.suspendedWindows;
+    NSArray<NSNumber *> *levels = self.suspendedLevels;
+    self.modalSuspended = NO;
+    self.suspendedWindows = nil;
+    self.suspendedLevels = nil;
+    NSMutableArray<NSString *> *parts = [NSMutableArray array];
+    NSUInteger index = 0;
+    for (UIWindow *window in windows) {
+        CGFloat level = index < levels.count
+            ? levels[index].doubleValue
+            : UIWindowLevelStatusBar + kCdnOverlayLevelOffset;
+        window.windowLevel = level;
+        window.userInteractionEnabled = YES;
+        [parts addObject:[NSString stringWithFormat:@"%@→%.1f",
+                          NSStringFromClass(window.class), window.windowLevel]];
+        index++;
+    }
+    [self syncHostWindow];
+    CdnImporterLog(@"[overlay] 系统弹窗结束，悬浮层恢复：%@",
+                   parts.count > 0 ? [parts componentsJoinedByString:@"，"] : @"(无)");
 }
 
 #pragma mark - 该收球就收球
@@ -526,6 +670,22 @@ static BOOL CdnImporterAnyModalPresented(void) {
         }
         // 每 2s 复查宿主：登录插件的覆盖层起来/收掉都能在 2s 内切过去（同层 ↔ 自己的窗口）
         [self syncHostWindow];
+        // 让路期间看门狗盯着：系统弹窗若已经不在（回调漏掉的极端情况），连续 ≈6s 没弹窗
+        // 就自动把悬浮层恢复回来，免得球和面板永远沉在普通窗口下面点不到。
+        if (self.modalSuspended) {
+            if (CdnImporterAnyModalPresented()) {
+                self.modalAbsentTicks = 0;
+            } else {
+                self.modalAbsentTicks++;
+                if (self.modalAbsentTicks >= 3) {
+                    self.modalAbsentTicks = 0;
+                    CdnImporterLog(@"[overlay] 看门狗：系统弹窗已不在，自动恢复悬浮层");
+                    [self resumeAfterSystemModal];
+                }
+            }
+        } else {
+            self.modalAbsentTicks = 0;
+        }
         // 每 15 跳（≈30s）复查一次资源完整度：导完 / 版本变了 / 手动删了 info.json 都能自愈
         self.watchdogTicks++;
         if (self.watchdogTicks % 15 == 0) {
@@ -620,6 +780,7 @@ static BOOL CdnImporterAnyModalPresented(void) {
         [container addSubview:self.panel.view];
     }
     self.panel.view.hidden = NO;
+    [self updateOwnWindowVisibility];
     [self.panel refreshFromDisk];
 }
 
@@ -631,8 +792,10 @@ static BOOL CdnImporterAnyModalPresented(void) {
         return;
     }
     self.panel.view.hidden = YES;
+    [self updateOwnWindowVisibility];
     // 关面板时顺手复查一次：导入刚成功的话，球这次就收起来了
     [self refreshBallVisibilityForCompleteness];
+    [self updateOwnWindowVisibility];
 }
 
 @end

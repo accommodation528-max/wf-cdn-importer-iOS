@@ -101,3 +101,80 @@ test("导入成功留下标记；面板切「强制」会广播给 overlay", () 
     assert.match(engine, /CdnImporterImportedMarkerPath\(\)/)
     assert.match(panel, /@\[@"悬浮球\(自动\)", @"handleToggleForceBall:"\]/)
 })
+
+//   ③ 弹系统弹窗（选文件 / 选文件夹 / 分享面板）时必须把**承载面板的那块窗口**降下去：
+//      同层共存时面板挂在登录插件的窗口（level = statusBar + 100）里，只降自己的窗口没用；
+//      而且 syncHostWindow / 看门狗会在弹窗出现的那一瞬间把层级抬回去 —— 用户看到的就是
+//      「选择器被面板盖住、点不到、关不掉」。
+test("系统弹窗让路：降级的是宿主窗口，而且让路期间看门狗不会把层级抬回去", () => {
+    const overlay = read("CdnImporterOverlay.m")
+    const overlayHeader = read("CdnImporterOverlay.h")
+    const panel = read("CdnImporterPanelViewController.m")
+
+    assert.match(overlayHeader, /- \(void\)suspendForSystemModal;/)
+    assert.match(overlayHeader, /- \(void\)resumeAfterSystemModal;/)
+
+    const suspend = sliceFunction(overlay, "- (void)suspendForSystemModal")
+    assert.ok(suspend.length > 0, "没找到 suspendForSystemModal 的实现")
+    assert.match(overlay, /add\(self\.ball\.superview\.window\)/)
+    assert.match(overlay, /add\(self\.panel\.view\.superview\.window\)/)
+    assert.match(suspend, /UIWindowLevelNormal - 1\.0/)
+    assert.match(suspend, /self\.modalSuspended = YES;/)
+    assert.ok(!/self\.modalSuspended = YES;/.test(sliceFunction(overlay, "- (void)resumeAfterSystemModal")),
+        "resumeAfterSystemModal 不该把 modalSuspended 置 YES")
+
+    const sync = sliceFunction(overlay, "- (void)syncHostWindow")
+    assert.ok(sync.length > 0, "没找到 syncHostWindow 的实现")
+    assert.match(sync, /if \(!shared && !self\.modalSuspended\) \{/)
+    assert.match(sync, /setWindowLevel:UIWindowLevelStatusBar \+ kCdnOverlayLevelOffset/)
+
+    // 面板只管「请求让路 / 请求恢复」，不再自己去改 overlay 的 windowLevel
+    const panelSuspend = sliceFunction(panel, "- (void)cdn_suspendOverlayForModal")
+    assert.match(panelSuspend, /suspendForSystemModal\]/)
+    assert.doesNotMatch(panelSuspend, /windowLevel/)
+    const panelRestore = sliceFunction(panel, "- (void)cdn_restoreOverlayAfterModal")
+    assert.match(panelRestore, /resumeAfterSystemModal\]/)
+
+    // 弹窗宿主不选悬浮层窗口（自己的和登录插件的都不行）
+    const presenter = sliceFunction(panel, "- (nullable UIViewController *)cdn_presenter")
+    assert.match(presenter, /window\.windowLevel > UIWindowLevelNormal/)
+})
+
+//   ④ 导入完成后球被收起、面板也关了，屏幕上那块覆盖窗口必须让出触摸：
+//      只在根视图上做穿透不够 —— UIWindow.hitTest: 在所有子视图都不认领时会返回窗口自己，
+//      整屏触摸就被空窗口吃掉（真机表现：导入完退出面板，整个界面点不动）。
+test("没有内容时覆盖窗口必须让出触摸：窗口命中自身返回 nil + 球与面板都没显示时整窗隐藏", () => {
+    const overlay = read("CdnImporterOverlay.m")
+
+    // ① 覆盖窗口是 UIWindow 子类，命中窗口自身时返回 nil
+    assert.match(overlay, /@interface CdnImporterOverlayWindow : UIWindow/)
+    const windowImpl = overlay.slice(overlay.indexOf("@implementation CdnImporterOverlayWindow"))
+    assert.ok(windowImpl.length > 0, "没找到 CdnImporterOverlayWindow 的实现")
+    const windowHit = sliceFunction(windowImpl, "- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event")
+    assert.ok(windowHit.length > 0, "覆盖窗口没重写 hitTest:")
+    assert.match(windowHit, /return hit == self \? nil : hit;/)
+    assert.match(windowImpl, /- \(BOOL\)canBecomeKeyWindow \{\s*return NO;/)
+
+    // ② buildWindowWithScene 建的就是这块窗口（根视图的穿透仍然保留）
+    const build = sliceFunction(overlay, "- (void)buildWindowWithScene")
+    assert.ok(build.length > 0, "没找到 buildWindowWithScene 的实现")
+    assert.match(build, /\[\[CdnImporterOverlayWindow alloc\] initWithWindowScene:scene\]/)
+    assert.match(overlay, /@interface CdnImporterPassthroughView : UIView/)
+    assert.match(sliceFunction(overlay, "- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event"),
+        /return hit == self \? nil : hit;/)
+
+    // ③ 没有内容（既没显示球也没开面板）或者同层共存时，整块窗口 hidden
+    const update = sliceFunction(overlay, "- (void)updateOwnWindowVisibility")
+    assert.ok(update.length > 0, "没找到 updateOwnWindowVisibility 的实现")
+    assert.match(update, /BOOL shared = \(self\.ball\.superview != nil && self\.ball\.superview != self\.window\);/)
+    assert.match(update, /BOOL panelOpen = \(self\.panel != nil/)
+    assert.match(update, /BOOL ballShown = \(self\.ball != nil && !self\.ball\.hidden\);/)
+    assert.match(update, /BOOL shouldHide = shared \|\| \(!panelOpen && !ballShown\);/)
+    assert.match(update, /self\.window\.hidden = shouldHide;/)
+
+    // ④ 四条状态变化路径都要立刻重算窗口可见性（不能只等看门狗那 2 秒）
+    assert.match(sliceFunction(overlay, "- (void)syncHostWindow"), /\[self updateOwnWindowVisibility\];/)
+    assert.match(sliceFunction(overlay, "- (void)setBallVisible:"), /\[self updateOwnWindowVisibility\];/)
+    assert.match(sliceFunction(overlay, "- (void)showPanel"), /\[self updateOwnWindowVisibility\];/)
+    assert.match(sliceFunction(overlay, "- (void)hidePanel"), /\[self updateOwnWindowVisibility\];/)
+})

@@ -24,6 +24,14 @@ NS_ASSUME_NONNULL_BEGIN
 /// 从非 key 的覆盖窗口弹 UIDocumentPicker，在 iOS 26 上会出现「点了『打开』但 delegate 不回调」。
 + (nullable UIWindow *)overlayWindow;
 
+/// 弹系统弹窗（文档选择器 / 分享面板）之前调用：把承载悬浮球与面板的窗口（可能是别人的
+/// 悬浮层窗口 —— 同层共存时我们的面板就挂在登录插件的窗口里）全部降到普通窗口之下并关掉
+/// 交互，让系统弹窗露出来、点得到。看门狗 / 窗口通知在让路期间不会把层级抬回去。
+- (void)suspendForSystemModal;
+
+/// 系统弹窗收起（选中 / 取消 / 失败）后调用，恢复让路前的窗口层级与交互。
+- (void)resumeAfterSystemModal;
+
 @end
 
 NS_ASSUME_NONNULL_END

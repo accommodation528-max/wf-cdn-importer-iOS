@@ -44,11 +44,6 @@ static BOOL CdnPanelNameLooksLikeTar(NSString *name) {
 @property (nonatomic, strong, nullable) NSArray<NSURL *> *lastBatchURLs;  ///< 供「撤销上次」
 /// 选择器本体要留个强引用：iOS 26 里 picker 一旦被释放，系统侧的「打开」回调会静默丢掉。
 @property (nonatomic, strong, nullable) UIDocumentPickerViewController *activePicker;
-/// 弹系统弹窗期间被临时降级的悬浮层窗口：覆盖窗口 level 高于普通窗口，iOS 16+ 上会把
-/// 选择器上的点击吃掉（界面看着正常、其实点不到），所以弹之前先把它压到 App 窗口之下。
-@property (nonatomic, strong, nullable) UIWindow *suspendedOverlayWindow;
-@property (nonatomic) CGFloat suspendedOverlayLevel;
-@property (nonatomic) BOOL activeModalDemotedOverlay;
 @property (nonatomic) NSUInteger pickBatchCount;
 @property (nonatomic, strong, nullable) CdnImportEngine *engine;
 @property (nonatomic, strong, nullable) CdnImportResult *lastResult;
@@ -382,34 +377,18 @@ static BOOL CdnPanelNameLooksLikeTar(NSString *name) {
 
 #pragma mark - 弹窗（先找对「由谁来 present」）
 
-/// 弹系统弹窗（文件选择器 / 分享面板）之前把我们的悬浮层压到 App 窗口之下。
-/// 覆盖窗口的 windowLevel 是 statusBar + 90，比普通窗口高；iOS 16 起它会稳稳压住
-/// 系统选择器，用户点哪儿都点不到（面板看似正常、回调一次都不来）。降级期间悬浮球
-/// 会短暂看不见，弹窗收起后立刻恢复。
+/// 弹系统弹窗（文件选择器 / 分享面板）之前让悬浮层让路。降级统一由 CdnImporterOverlay
+/// 做：同层共存时面板挂在登录插件的窗口里（level = statusBar + 100），只降「自己的窗口」
+/// 没用；而且看门狗 / 窗口通知之前会立刻把降级撤销（见 syncHostWindow 的 modalSuspended）。
 - (void)cdn_suspendOverlayForModal {
-    if (self.activeModalDemotedOverlay) return;
-    UIWindow *overlay = [CdnImporterOverlay overlayWindow];
-    if (overlay == nil) return;
-    self.suspendedOverlayWindow = overlay;
-    self.suspendedOverlayLevel = overlay.windowLevel;
-    overlay.windowLevel = UIWindowLevelNormal - 1.0;
-    // 双保险：窗口层级降到底之后再把交互关掉，确保系统选择器的触摸不会被我们截走。
-    overlay.userInteractionEnabled = NO;
-    self.activeModalDemotedOverlay = YES;
-    CdnImporterLog(@"[panel] 悬浮层临时降到 %.1f（原 %.1f）、交互关闭，给系统弹窗让路",
-                   overlay.windowLevel, self.suspendedOverlayLevel);
+    [[CdnImporterOverlay sharedOverlay] suspendForSystemModal];
+    CdnImporterLog(@"[panel] 请求悬浮层给系统弹窗让路");
 }
 
 /// 弹窗结束（选中 / 取消 / 失败）时把悬浮层恢复回原来的层级。
 - (void)cdn_restoreOverlayAfterModal {
-    if (!self.activeModalDemotedOverlay) return;
-    UIWindow *overlay = self.suspendedOverlayWindow;
-    self.suspendedOverlayWindow = nil;
-    self.activeModalDemotedOverlay = NO;
-    if (overlay == nil) return;
-    overlay.windowLevel = self.suspendedOverlayLevel;
-    overlay.userInteractionEnabled = YES;
-    CdnImporterLog(@"[panel] 悬浮层恢复 level=%.1f、交互恢复", overlay.windowLevel);
+    [[CdnImporterOverlay sharedOverlay] resumeAfterSystemModal];
+    CdnImporterLog(@"[panel] 系统弹窗收尾，请求恢复悬浮层");
 }
 
 /// 面板的 view 是直接 addSubview 到容器上的（同层共存时还挂在登录插件的窗口里），
@@ -434,6 +413,9 @@ static BOOL CdnPanelNameLooksLikeTar(NSString *name) {
     for (UIWindow *window in windows) {
         if (window.hidden || window.alpha < 0.01) continue;
         if (window == overlayWindow) continue;
+        // 别的悬浮层窗口（登录插件，level = statusBar + 100）同样不能当宿主：它的窗口马上会被
+        // 我们降级到普通窗口之下，从它弹出来的选择器就会跟着沉底、看不见。
+        if (window.windowLevel > UIWindowLevelNormal) continue;
         UIViewController *controller = window.rootViewController;
         if (controller == nil) continue;
         while (controller.presentedViewController != nil) {
@@ -461,9 +443,9 @@ static BOOL CdnPanelNameLooksLikeTar(NSString *name) {
 }
 
 /// 用 cdn_presenter 弹窗；没有可用窗口时记一行日志（调用方自己决定还要不要兜底）。
-/// iOS 16+ 的两个坑都在这里兜：①覆盖窗口抢点击 → 先把悬浮层降级；②present 被静默丢弃
-/// （宿主任 VC 不在窗口层级里）→ 0.8 秒后复查 presentingViewController，没挂上就换
-/// 悬浮窗口自己的 rootViewController 再弹一次，并把两次结果都写进日志。
+/// iOS 16+ 的两个坑都在这里兜：①覆盖窗口抢点击、盖住选择器 → 先把悬浮层降级（含同层宿主窗口）；
+/// ②present 被静默丢弃（宿主任 VC 不在窗口层级里）→ 0.8 秒后复查 presentingViewController，
+/// 没挂上就换另一块普通窗口的顶层 VC 再弹一次，并把两次结果都写进日志。
 - (BOOL)cdn_present:(UIViewController *)controller note:(NSString *)note {
     UIViewController *presenter = [self cdn_presenter];
     if (presenter == nil) {
@@ -487,9 +469,29 @@ static BOOL CdnPanelNameLooksLikeTar(NSString *name) {
                            note, NSStringFromClass(controller.presentingViewController.class));
             return;
         }
+        // 换宿主：不再用悬浮窗口自己的 rootViewController —— 它正被降级到普通窗口之下，
+        // 从它弹出来的选择器会跟着沉底、用户根本看不见。改找另一块普通窗口的顶层 VC。
         UIWindow *overlay = [CdnImporterOverlay overlayWindow];
-        UIViewController *retryHost = overlay.rootViewController;
-        CdnImporterLog(@"[panel] 「%@」没挂上（presenter=%@ 被静默丢弃），改用悬浮窗口宿主=%@",
+        UIViewController *retryHost = nil;
+        NSMutableArray<UIWindow *> *retryWindows = [NSMutableArray array];
+        for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+            if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+            [retryWindows addObjectsFromArray:((UIWindowScene *)scene).windows];
+        }
+        for (UIWindow *window in retryWindows) {
+            if (window.hidden || window.alpha < 0.01) continue;
+            if (window == overlay || window.windowLevel > UIWindowLevelNormal) continue;
+            UIViewController *candidate = window.rootViewController;
+            if (candidate == nil) continue;
+            while (candidate.presentedViewController != nil) {
+                candidate = candidate.presentedViewController;
+            }
+            if (candidate == presenter) continue;
+            if (retryHost == nil || window.isKeyWindow) {
+                retryHost = candidate;
+            }
+        }
+        CdnImporterLog(@"[panel] 「%@」没挂上（presenter=%@ 被静默丢弃），改用另一块普通窗口的宿主=%@",
                        note, NSStringFromClass(presenter.class),
                        retryHost != nil ? NSStringFromClass(retryHost.class) : @"?");
         if (retryHost == nil || retryHost.presentedViewController != nil) {
@@ -710,9 +712,13 @@ static BOOL CdnPanelNameLooksLikeTar(NSString *name) {
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"开始导入？"
                                                                   message:message
                                                            preferredStyle:UIAlertControllerStyleAlert];
-    [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
     __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:^(UIAlertAction *action) {
+        // 确认框本身也是「系统弹窗」：点掉之后要立刻把悬浮层恢复回来
+        [weakSelf cdn_restoreOverlayAfterModal];
+    }]];
     [alert addAction:[UIAlertAction actionWithTitle:@"开始导入" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
+        [weakSelf cdn_restoreOverlayAfterModal];
         [weakSelf runWithDryRun:NO];
     }]];
     [self cdn_present:alert note:@"开始导入确认"];
@@ -892,7 +898,10 @@ static BOOL CdnPanelNameLooksLikeTar(NSString *name) {
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"导入未完成"
                                                                   message:message
                                                            preferredStyle:UIAlertControllerStyleAlert];
-    [alert addAction:[UIAlertAction actionWithTitle:@"知道了" style:UIAlertActionStyleDefault handler:nil]];
+    __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:@"知道了" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        [weakSelf cdn_restoreOverlayAfterModal];
+    }]];
     [self cdn_present:alert note:@"导入未完成提示"];
 }
 
@@ -910,7 +919,10 @@ static BOOL CdnPanelNameLooksLikeTar(NSString *name) {
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:title
                                                                   message:message
                                                            preferredStyle:UIAlertControllerStyleAlert];
-    [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+    __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        [weakSelf cdn_restoreOverlayAfterModal];
+    }]];
     [self cdn_present:alert note:@"结果提示"];
 }
 

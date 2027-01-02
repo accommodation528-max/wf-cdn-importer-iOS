@@ -219,6 +219,47 @@ node ios/importer/tools/inject-dylib.mjs --ipa step1.ipa --dylib CdnImporter.dyl
 所以两边的覆盖层来回起落都能在 2s 内切换宿主。日志里写清当前宿主：
 `宿主=SpLoginPassView（同层，lvl=1100）` 或 `宿主=自己的窗口 lvl=1090`；重叠避让也会各写一行。
 
+### 4.2 弹系统弹窗时给选择器让路（v1.9.1 修正）
+
+系统弹窗（`UIDocumentPicker` 选文件 / 选文件夹、`UIActivityViewController` 分享面板）自建的窗口
+等级在普通窗口（0）附近，而我们的悬浮层窗口是 1090，同层共存时面板还挂在登录插件的窗口里
+（1100）—— 不降级的话，选择器界面会被面板**整个盖住、点不到也关不掉**。
+
+`CdnImporterOverlay` 的 `-suspendForSystemModal` / `-resumeAfterSystemModal` 负责这件事：
+
+- 降级的窗口 = 自己的覆盖窗口 + **球/面板此刻实际所在的宿主窗口**（`ball.superview.window`、
+  `panel.view.superview.window`）—— 之前只降 `overlayWindow` 一块，同层共存时那块窗口是
+  `hidden` 的，等于没降；
+- 降级期间 `modalSuspended = YES`，`syncHostWindow` 不再把窗口层级抬回去 —— 之前选择器一出现
+  就触发 `UIWindowDidBecomeKey`、看门狗每 2s 又调一次 `syncHostWindow`，刚降下去就被抬回 1090；
+- 弹窗收起（选中 / 取消 / 失败）恢复原层级与交互；如果回调漏了，看门狗连续 ≈6s 看不到任何
+  `presentedViewController` 会自动恢复；
+- 弹窗宿主 `cdn_presenter` 排除所有等级 > `UIWindowLevelNormal` 的窗口（别的悬浮层也不选）。
+
+日志：`[overlay] 给系统弹窗让路：1 块窗口降级（SpLoginPassView所属窗口 1100.0→-1.0）`、
+`[overlay] 系统弹窗结束，悬浮层恢复：…`、`[panel] 请求悬浮层给系统弹窗让路`。
+
+自己的提示框（「开始导入？」「导入完成」「导入未完成」）同样算系统弹窗：确认 / 知道 / 好
+三个按钮的 handler 里立刻恢复悬浮层（以前 handler 是 nil，要等看门狗 ≈6s 才恢复）。
+
+### 4.3 覆盖窗口必须让出触摸（v1.9.1 修正：导入完退出面板后整屏点不动）
+
+只在根视图 `CdnImporterPassthroughView` 上做穿透**不够**：`UIWindow.hitTest:withEvent:` 在所有子视图
+都不认领触摸时会**返回窗口自己**，UIKit 于是把触摸算给这块透明覆盖窗口（1090 层），下面的游戏
+一个事件都收不到。真机表现就是「导入完成、球被收起、退出导入面板之后，整个游戏点不动」——
+那时屏幕上只剩一块没有内容的空窗口压在游戏上面（用户报的「层太高了」就是它）。
+
+两道保险（`CdnImporterOverlay.m`）：
+
+1. `CdnImporterOverlayWindow : UIWindow`（`buildWindowWithScene` 建的就是它）：
+   - `hitTest:withEvent:` —— `[super hitTest:]` 返回窗口自身时返回 `nil`，触摸继续交给下层窗口；
+   - `canBecomeKeyWindow` 返回 `NO` —— 不抢游戏的 key 窗口（key 来回变会惊动游戏 / AIR）。
+2. `-updateOwnWindowVisibility` —— 球没显示、面板也没开（或者同层共存、球挂在登录插件窗口里）
+   时把整块覆盖窗口 `hidden` 掉；球回来 / 面板打开时立刻重新显示。调用点：`syncHostWindow`、
+   `setBallVisible:`、`showPanel`、`hidePanel`，看门狗每 2s 再兜一次。
+   日志（只在状态翻转时写）：`[overlay] 覆盖窗口收起（同层=否 球=隐藏 面板=关闭）` /
+   `[overlay] 覆盖窗口显示（同层=否 球=显示 面板=打开）`。
+
 ## 5. 怎么把资源送到设备
 
 | 途径 | 做法 | 备注 |
