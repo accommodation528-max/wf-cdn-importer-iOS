@@ -1,0 +1,8 @@
+run=53277969611 attempt=10
+ref=refs/tags/v1.9.2 sha=70b7b305452d57bedf467f13082d753978b30865
+patch_base=http://192.168.1.10:8001/patch/cn/
+ProductName:		macOS
+ProductVersion:		26.7.3
+BuildVersion:		25G342
+Xcode 26.6
+Build version 17F113
