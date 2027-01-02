@@ -337,7 +337,7 @@ static BOOL CdnPanelNameLooksLikeTar(NSString *name) {
     for (NSUInteger index = 0; index < self.actionButtons.count; index++) {
         BOOL enabled = YES;
         if (self.busy) {
-            enabled = (index == 4);   // 只有「取消」在忙时可用
+            enabled = (index == 4 || index == 5);   // 忙时可用「取消」和「关闭」（关闭只是收起面板，导入继续在后台跑）
         } else {
             enabled = (index != 4);   // 不忙时「取消」不可用
         }
@@ -731,6 +731,9 @@ static BOOL CdnPanelNameLooksLikeTar(NSString *name) {
 }
 
 - (void)handleClose:(UIButton *)sender {
+    if (self.busy) {
+        [self appendLog:@"面板已收起，导入仍在后台继续（点悬浮球可再打开看进度）"];
+    }
     if (self.closeHandler != nil) self.closeHandler();
 }
 
@@ -814,6 +817,9 @@ static BOOL CdnPanelNameLooksLikeTar(NSString *name) {
     UIViewController *presenter = [self cdn_presenter];
     if (presenter == nil) {
         [self appendLog:@"没有可用的窗口来弹分享面板，用上面的剪贴板方式取日志"];
+    } else if (presenter.presentedViewController != nil) {
+        // 已有弹窗在显示时再 present 会被 UIKit 静默丢掉，而且会让悬浮层一直降级到看门狗兜底
+        [self appendLog:@"当前已有弹窗在显示，先关掉它再点「导出日志」（剪贴板里已经有一份）"];
     } else {
         NSURL *url = [NSURL fileURLWithPath:path];
         UIActivityViewController *activity = [[UIActivityViewController alloc] initWithActivityItems:@[url]

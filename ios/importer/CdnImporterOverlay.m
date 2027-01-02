@@ -202,9 +202,10 @@ static BOOL CdnImporterAnyModalPresented(void) {
 /// 正在给系统弹窗让路：为 YES 时 syncHostWindow 不再把窗口层级抬回去（否则弹窗一出现，
 /// UIWindowDidBecomeKey / 看门狗就会把我们重新抬到选择器上面，用户看到的还是被面板盖住）。
 @property (nonatomic) BOOL modalSuspended;
-/// 让路时被降级的窗口及各自原来的层级（自己的窗口 + 同层宿主窗口可能都在里面）。
+/// 让路时被降级的窗口及各自原来的层级 / 交互状态（自己的窗口 + 同层宿主窗口可能都在里面）。
 @property (nonatomic, copy, nullable) NSArray<UIWindow *> *suspendedWindows;
 @property (nonatomic, copy, nullable) NSArray<NSNumber *> *suspendedLevels;
+@property (nonatomic, copy, nullable) NSArray<NSNumber *> *suspendedInteractions;
 /// 看门狗连续发现「没有系统弹窗在显示」的跳数（≥3 就自动恢复悬浮层）。
 @property (nonatomic) NSUInteger modalAbsentTicks;
 @end
@@ -558,11 +559,14 @@ static BOOL CdnImporterAnyModalPresented(void) {
     NSArray<UIWindow *> *windows = [self modalWindows];
     if (windows.count == 0) return;
     NSMutableArray<NSNumber *> *levels = [NSMutableArray array];
+    NSMutableArray<NSNumber *> *interactions = [NSMutableArray array];
     for (UIWindow *window in windows) {
         [levels addObject:@(window.windowLevel)];
+        [interactions addObject:@(window.userInteractionEnabled)];
     }
     self.suspendedWindows = windows;
     self.suspendedLevels = levels;
+    self.suspendedInteractions = interactions;
     self.modalSuspended = YES;
     NSMutableArray<NSString *> *parts = [NSMutableArray array];
     NSUInteger index = 0;
@@ -587,9 +591,11 @@ static BOOL CdnImporterAnyModalPresented(void) {
     if (!self.modalSuspended) return;
     NSArray<UIWindow *> *windows = self.suspendedWindows;
     NSArray<NSNumber *> *levels = self.suspendedLevels;
+    NSArray<NSNumber *> *interactions = self.suspendedInteractions;
     self.modalSuspended = NO;
     self.suspendedWindows = nil;
     self.suspendedLevels = nil;
+    self.suspendedInteractions = nil;
     NSMutableArray<NSString *> *parts = [NSMutableArray array];
     NSUInteger index = 0;
     for (UIWindow *window in windows) {
@@ -597,7 +603,8 @@ static BOOL CdnImporterAnyModalPresented(void) {
             ? levels[index].doubleValue
             : UIWindowLevelStatusBar + kCdnOverlayLevelOffset;
         window.windowLevel = level;
-        window.userInteractionEnabled = YES;
+        BOOL interaction = index < interactions.count ? interactions[index].boolValue : YES;
+        window.userInteractionEnabled = interaction;
         [parts addObject:[NSString stringWithFormat:@"%@→%.1f",
                           NSStringFromClass(window.class), window.windowLevel]];
         index++;

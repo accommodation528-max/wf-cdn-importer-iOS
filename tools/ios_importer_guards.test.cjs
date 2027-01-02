@@ -178,3 +178,28 @@ test("没有内容时覆盖窗口必须让出触摸：窗口命中自身返回 n
     assert.match(sliceFunction(overlay, "- (void)showPanel"), /\[self updateOwnWindowVisibility\];/)
     assert.match(sliceFunction(overlay, "- (void)hidePanel"), /\[self updateOwnWindowVisibility\];/)
 })
+
+//   ⑥ 导入进行中「关闭」也得能点（关闭只是收起面板，导入在后台继续）；
+//      恢复让路时把窗口原本的交互状态还回去（不是一律 YES）；已有弹窗时导出日志别硬弹。
+test("导入进行中「关闭」也可用；恢复让路还回原来的交互状态；已有弹窗时导出日志不乱弹", () => {
+    const panel = read("CdnImporterPanelViewController.m")
+    const updateButtons = sliceFunction(panel, "- (void)updateButtons")
+    assert.ok(updateButtons.length > 0, "没找到 updateButtons 的实现")
+    assert.match(updateButtons, /enabled = \(index == 4 \|\| index == 5\);/)
+
+    const close = sliceFunction(panel, "- (void)handleClose:(UIButton *)sender")
+    assert.ok(close.length > 0, "没找到 handleClose: 的实现")
+    assert.match(close, /if \(self\.busy\) \{\s*\[self appendLog:@"面板已收起，导入仍在后台继续/)
+
+    const exportLog = sliceFunction(panel, "- (void)handleExportLog:(UIButton *)sender")
+    assert.ok(exportLog.length > 0, "没找到 handleExportLog: 的实现")
+    assert.match(exportLog, /presenter\.presentedViewController != nil/)
+
+    const overlay = read("CdnImporterOverlay.m")
+    assert.match(overlay, /NSArray<NSNumber \*> \*suspendedInteractions;/)
+    assert.match(sliceFunction(overlay, "- (void)suspendForSystemModal"), /self\.suspendedInteractions = interactions;/)
+    const resume = sliceFunction(overlay, "- (void)resumeAfterSystemModal")
+    assert.ok(resume.length > 0, "没找到 resumeAfterSystemModal 的实现")
+    assert.match(resume, /BOOL interaction = index < interactions\.count \? interactions\[index\]\.boolValue : YES;/)
+    assert.match(resume, /window\.userInteractionEnabled = interaction;/)
+})
